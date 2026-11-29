@@ -770,6 +770,7 @@ export default function App() {
       const preloadWindowIds = new Set<string>(activeIds);
       const keepAttachedIds = new Set<string>(activeIds);
       const prewarmTargets = new Map<string, number>();
+      const urgentPreseekIds = new Set<string>();
       let upcomingVideoCount = 0;
 
       for (const s of segments) {
@@ -787,6 +788,10 @@ export default function App() {
               upcoming.id,
               Math.min(maxSafe, Math.max(0, upcoming.sourceStartSec % vDur))
             );
+            // Critical 0.75–1.25s lookahead before clip switch: decode exact sourceStartSec frame beforehand
+            if (dt <= 1.25) {
+              urgentPreseekIds.add(upcoming.id);
+            }
           }
           upcomingVideoCount++;
         } else if (dt <= 18 && keepAttachedIds.size < 22) {
@@ -932,7 +937,9 @@ export default function App() {
         } else if (prewarmSec !== undefined) {
           v.muted = true;
           if (!v.paused) v.pause();
-          if (v.readyState < 1 || (!v.seeking && Math.abs(v.currentTime - prewarmSec) > 0.05)) {
+          const isUrgent = urgentPreseekIds.has(item.id);
+          const preseekTol = isUrgent ? 0.025 : 0.05;
+          if (v.readyState < (isUrgent ? 2 : 1) || (!v.seeking && Math.abs(v.currentTime - prewarmSec) > preseekTol)) {
             applySafeSeek(prewarmSec);
           }
         } else {
@@ -2456,6 +2463,12 @@ export default function App() {
       let preservedLockedClips: VisualMediaState[] = [];
       let placements = [] as ReturnType<typeof generateAutoClipPlan>;
 
+      const effectiveSyncCfg: AutoClipGenerateConfig = {
+        ...autoCfg,
+        syncAnalysisMode: autoCfg.syncAnalysisMode ?? cfg.syncAnalysisMode ?? 'energy_arrangement',
+        arrangementDynamics: autoCfg.arrangementDynamics ?? cfg.arrangementDynamics ?? 0.7,
+      };
+
       if (hasLockedInReplace) {
         const lockSourceItems =
           cfg.slideshowMode !== 'manual'
@@ -2468,7 +2481,7 @@ export default function App() {
           cfg.manualBeatMarkers,
           bounds.trimBase,
           maxLimit,
-          autoCfg,
+          effectiveSyncCfg,
           {
             hasAudio: Boolean(aud),
             monoData: monoDataRef.current,
@@ -2487,29 +2500,31 @@ export default function App() {
           bounds.trimBase,
           maxLimit,
           {
-            mode: autoCfg.mode,
-            rhythm: autoCfg.rhythm,
-            editorialProfile: autoCfg.editorialProfile,
-            transitionStyle: autoCfg.transitionStyle,
-            motionLevel: autoCfg.motionLevel,
-            mediaPriority: autoCfg.mediaPriority,
-            minClipSec: autoCfg.minClipSec,
-            maxClipSec: autoCfg.maxClipSec,
-            targetDurationSec: autoCfg.targetDurationSec,
+            mode: effectiveSyncCfg.mode,
+            rhythm: effectiveSyncCfg.rhythm,
+            editorialProfile: effectiveSyncCfg.editorialProfile,
+            transitionStyle: effectiveSyncCfg.transitionStyle,
+            motionLevel: effectiveSyncCfg.motionLevel,
+            mediaPriority: effectiveSyncCfg.mediaPriority,
+            minClipSec: effectiveSyncCfg.minClipSec,
+            maxClipSec: effectiveSyncCfg.maxClipSec,
+            targetDurationSec: effectiveSyncCfg.targetDurationSec,
             startOffsetSec,
-            avoidAdjacentRepeat: autoCfg.avoidAdjacentRepeat,
-            shuffleOrder: autoCfg.shuffleOrder,
-            excludeEdgeSec: autoCfg.excludeEdgeSec ?? 5,
+            avoidAdjacentRepeat: effectiveSyncCfg.avoidAdjacentRepeat,
+            shuffleOrder: effectiveSyncCfg.shuffleOrder,
+            excludeEdgeSec: effectiveSyncCfg.excludeEdgeSec ?? 5,
             excludeUsedUrls: isAppend ? excludeUsedUrls : undefined,
             excludeVideoRangesByUrl: isAppend ? excludeVideoRangesByUrl : undefined,
             preferAvoidUrls: !isAppend ? preferAvoidUrls : undefined,
             preferAvoidVideoRangesByUrl: !isAppend ? preferAvoidVideoRangesByUrl : undefined,
             fillToTargetEnd: Boolean(aud),
-            strictSingleUse: !autoCfg.allowReuseWhenExhausted,
+            strictSingleUse: !effectiveSyncCfg.allowReuseWhenExhausted,
             hasAudio: Boolean(aud),
             monoData: monoDataRef.current,
             sampleRate: aud?.sampleRate,
-            variationSeed: autoCfg.variationSeed,
+            syncAnalysisMode: effectiveSyncCfg.syncAnalysisMode,
+            arrangementDynamics: effectiveSyncCfg.arrangementDynamics,
+            variationSeed: effectiveSyncCfg.variationSeed,
           }
         );
       }
@@ -3553,16 +3568,21 @@ export default function App() {
       const aud = audioRef.current;
       if (!aud || items.length === 0) return;
       pushImmediateHistory();
-      const bounds = getEffectiveTimelineBounds(configRef.current, items, aud);
+      const cfg = configRef.current;
+      const bounds = getEffectiveTimelineBounds(cfg, items, aud);
       const plan = computeAutoBeatAlignedClips(
         items.length,
         bounds.clipDuration,
         trackBeatGrid,
-        configRef.current.manualBeatMarkers,
+        cfg.manualBeatMarkers,
         bounds.trimBase,
         mode,
         monoDataRef.current,
-        aud.sampleRate
+        aud.sampleRate,
+        {
+          syncAnalysisMode: cfg.syncAnalysisMode ?? 'energy_arrangement',
+          arrangementDynamics: cfg.arrangementDynamics ?? 0.7,
+        }
       );
       let cursor = 0;
       setMediaItems((prev) => {
@@ -3596,6 +3616,7 @@ export default function App() {
             durationSec: clippedDur,
             transitionDurationSec: nextTransitionDur,
             transitionOut: nextTransitionOut,
+            cutImpact: p.cutImpact,
             clipAudioMuted: true,
             clipAudioVolume: 0,
             transform: applyMotionAndTrans
@@ -5986,6 +6007,8 @@ export default function App() {
         beatDownbeatOffset={trackBeatGrid.downbeatOffset ?? 0}
         beatMetronomeEnabled={Boolean(config.beatMetronomeEnabled)}
         onToggleMetronome={handleToggleMetronome}
+        songStructure={songStructure}
+        onUpdateConfig={handleUpdateConfig}
         onSetTrimStart={handleSetTrimStart}
         onSetTrimEnd={handleSetTrimEnd}
         onChangeSlideshowMode={(mode) => handleUpdateConfig({ slideshowMode: mode })}

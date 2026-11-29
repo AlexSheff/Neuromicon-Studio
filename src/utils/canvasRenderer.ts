@@ -911,6 +911,23 @@ export function resolveBeatPulseScale(config: StudioConfig, beatPulse: number): 
   return 1 + beatPulse * 0.032 * config.backgroundPulse;
 }
 
+/**
+ * Compensates for perceptual lag (~120–180ms) during crossfades & motion wipes:
+ * when `beatCentered` is enabled, progress reaches ~65% visual dominance right at
+ * linear p = 0.5 (dead-on the beat timestamp) instead of lagging behind the beat.
+ */
+export function resolvePerceptualTransitionProgress(
+  p: number,
+  beatCentered = false
+): number {
+  const clamped = Math.max(0, Math.min(1, p));
+  if (!beatCentered || clamped <= 0 || clamped >= 1) return clamped;
+  return Math.max(
+    0,
+    Math.min(1, Math.pow(clamped, 0.64) * 0.85 + (1 - Math.pow(1 - clamped, 1.85)) * 0.15)
+  );
+}
+
 export function renderStudioFrame(params: RenderFrameParams): void {
   const {
     ctx,
@@ -978,6 +995,7 @@ export function renderStudioFrame(params: RenderFrameParams): void {
     const activeMedia = slice.activeIndex !== null ? mediaItems[slice.activeIndex] : null;
     const prevMedia = slice.prevIndex !== null ? mediaItems[slice.prevIndex] : null;
     const p = slice.transitionProgress;
+    const pVisual = resolvePerceptualTransitionProgress(p, Boolean(config.beatCenteredTransitions));
 
     const activeClipDur = Math.max(0.2, slice.activeSegmentDuration || activeMedia?.durationSec || clipDuration);
     const prevClipDur = Math.max(0.2, slice.prevSegmentDuration || prevMedia?.durationSec || clipDuration);
@@ -1006,7 +1024,7 @@ export function renderStudioFrame(params: RenderFrameParams): void {
       if (slice.transitionType === 'crossfade' || slice.transitionType === 'zoom_cross') {
         const isZoomCross = slice.transitionType === 'zoom_cross';
         const zoomInAmt = isZoomCross && (!reducedMotion && !config.stabilizeMotion)
-          ? 1 + (1 - applyEasing(p, 'ease_out')) * 0.065
+          ? 1 + (1 - applyEasing(pVisual, 'ease_out')) * 0.065
           : 1;
         if (Math.abs(zoomInAmt - 1) > 0.001) {
           ctx.save();
@@ -1073,10 +1091,12 @@ export function renderStudioFrame(params: RenderFrameParams): void {
           );
           ctx.save();
           ctx.filter = 'none';
-          const easedAlpha = isZoomCross ? 1 - applyEasing(p, 'ease_in_out') : 1 - p;
+          const easedAlpha = isZoomCross
+            ? 1 - applyEasing(pVisual, 'ease_in_out')
+            : 1 - pVisual;
           ctx.globalAlpha = Math.max(0, Math.min(1, easedAlpha));
           if (isZoomCross && !reducedMotion && !config.stabilizeMotion) {
-            const outZoom = 1 + applyEasing(p, 'ease_out') * 0.12;
+            const outZoom = 1 + applyEasing(pVisual, 'ease_out') * 0.12;
             ctx.translate(width * 0.5, height * 0.5);
             ctx.scale(outZoom, outZoom);
             ctx.translate(-width * 0.5, -height * 0.5);
@@ -1136,7 +1156,7 @@ export function renderStudioFrame(params: RenderFrameParams): void {
             1,
             Boolean(isExport)
           );
-          const wipeP = applyEasing(p, 'ease_in_out');
+          const wipeP = applyEasing(pVisual, 'ease_in_out');
           const edgeX = width * wipeP;
           ctx.save();
           ctx.beginPath();
@@ -1267,7 +1287,7 @@ export function renderStudioFrame(params: RenderFrameParams): void {
             1,
             Boolean(isExport)
           );
-          const whipP = applyEasing(p, 'ease_in_out');
+          const whipP = applyEasing(pVisual, 'ease_in_out');
           const boundaryX = (1 - whipP) * width;
           ctx.save();
           ctx.filter = 'none';
@@ -1305,17 +1325,17 @@ export function renderStudioFrame(params: RenderFrameParams): void {
       );
     }
 
-    // Subtle 110ms optical cut-impact glint on high-energy drop hard cuts (respects stabilized/reduced motion)
+    // Subtle 110ms optical cut-impact glint on high-energy cuts/fast motion impacts (respects stabilized/reduced motion)
     if (
       activeMedia &&
-      slice.transitionType === 'cut' &&
-      (activeMedia.cutImpact ?? 0) >= 0.72 &&
+      (slice.transitionType === 'cut' || slice.transitionType === 'zoom_cross' || slice.transitionType === 'slide') &&
+      (activeMedia.cutImpact ?? 0) >= 0.66 &&
       slice.slideLocalTime < 0.11 &&
       !config.stabilizeMotion &&
       !config.disableBeatPulse &&
       !reducedMotion
     ) {
-      const impactEnv = (1 - slice.slideLocalTime / 0.11) * Math.min(1, activeMedia.cutImpact ?? 0.72);
+      const impactEnv = (1 - slice.slideLocalTime / 0.11) * Math.min(1, activeMedia.cutImpact ?? 0.66);
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
       ctx.fillStyle = `rgba(255, 255, 255, ${(impactEnv * 0.075).toFixed(4)})`;

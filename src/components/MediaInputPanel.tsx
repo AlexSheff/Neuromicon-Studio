@@ -39,6 +39,7 @@ import {
   SlideshowMode,
   StudioConfig,
   SubtitleCue,
+  SyncAnalysisMode,
   TrimPresetId,
   VisualMediaState,
 } from '../types/studio';
@@ -289,6 +290,10 @@ export function MediaInputPanel({
     setVariationTake((prev) => prev + 1);
     onCreateRandomBeatAutoClip({
       ...autoClipCfg,
+      syncAnalysisMode:
+        autoClipCfg.syncAnalysisMode ?? config.syncAnalysisMode ?? 'energy_arrangement',
+      arrangementDynamics:
+        autoClipCfg.arrangementDynamics ?? config.arrangementDynamics ?? 0.7,
       variationSeed: nextSeed,
     });
   };
@@ -1867,6 +1872,86 @@ export function MediaInputPanel({
                               </button>
                             ))}
                           </div>
+                        </div>
+
+                        {/* Sync Analysis Mode & Arrangement Dynamics */}
+                        <div className="space-y-1.5 pt-0.5 border-t border-[#262B38]/60">
+                          <span className="text-[10px] text-gray-400 block">
+                            {t.syncAnalysisModeLabel}
+                          </span>
+                          <div className="grid grid-cols-2 gap-1">
+                            {(
+                              [
+                                {
+                                  id: 'energy_arrangement',
+                                  label: t.syncModeEnergyArrangement,
+                                },
+                                { id: 'grid_only', label: t.syncModeGridOnly },
+                              ] as { id: SyncAnalysisMode; label: string }[]
+                            ).map((sm) => {
+                              const currentMode =
+                                autoClipCfg.syncAnalysisMode ??
+                                config.syncAnalysisMode ??
+                                'energy_arrangement';
+                              return (
+                                <button
+                                  key={sm.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setAutoClipCfg((prev) => ({
+                                      ...prev,
+                                      syncAnalysisMode: sm.id,
+                                    }));
+                                    onUpdateConfig({ syncAnalysisMode: sm.id });
+                                  }}
+                                  className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
+                                    currentMode === sm.id
+                                      ? 'border-cyan-500/80 bg-cyan-500/15 text-cyan-200'
+                                      : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
+                                  }`}
+                                >
+                                  {sm.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {(autoClipCfg.syncAnalysisMode ??
+                            config.syncAnalysisMode ??
+                            'energy_arrangement') === 'energy_arrangement' && (
+                            <label className="block space-y-0.5">
+                              <div className="flex justify-between text-[9.5px] text-gray-400">
+                                <span>{t.arrangementDynamicsLabel}</span>
+                                <span className="font-mono text-gray-200">
+                                  {Math.round(
+                                    (autoClipCfg.arrangementDynamics ??
+                                      config.arrangementDynamics ??
+                                      0.7) * 100
+                                  )}
+                                  %
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                value={
+                                  autoClipCfg.arrangementDynamics ??
+                                  config.arrangementDynamics ??
+                                  0.7
+                                }
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  setAutoClipCfg((prev) => ({
+                                    ...prev,
+                                    arrangementDynamics: val,
+                                  }));
+                                  onUpdateConfig({ arrangementDynamics: val });
+                                }}
+                                className="w-full studio-slider"
+                              />
+                            </label>
+                          )}
                         </div>
 
                         {/* Beat-Centered Transitions */}

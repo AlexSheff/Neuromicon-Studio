@@ -569,6 +569,10 @@ export const TRANSLATIONS = {
     autoClipMixPhotoBeats: 'Фото на удары',
     songStructureSeekHint: 'Клик по секции — переход',
     lockedPreservedToast: 'Закреплённые клипы сохранены на местах',
+    syncAnalysisModeLabel: 'Режим синхронизации',
+    syncModeGridOnly: 'Только сетка',
+    syncModeEnergyArrangement: 'Энергия и аранжировка',
+    arrangementDynamicsLabel: 'Чувств. к динамике',
 
     presets: {
       none: { name: 'Отключён', desc: 'Чистый кадр без визуализатора и пульсации' },
@@ -1144,6 +1148,10 @@ export const TRANSLATIONS = {
     autoClipMixPhotoBeats: 'Photo Beats',
     songStructureSeekHint: 'Click section to seek',
     lockedPreservedToast: 'Locked clips kept in place',
+    syncAnalysisModeLabel: 'Sync Engine Mode',
+    syncModeGridOnly: 'Grid Only',
+    syncModeEnergyArrangement: 'Energy & Arrangement',
+    arrangementDynamicsLabel: 'Dynamics Sensitivity',
 
     presets: {
       none: { name: 'Disabled', desc: 'Clean frame without visualizer or beat pulse' },

@@ -727,6 +727,8 @@ export const DEFAULT_STUDIO_CONFIG: StudioConfig = {
   beatOffsetSec: 0,
   beatDownbeatShift: 0,
   beatMetronomeEnabled: false,
+  syncAnalysisMode: 'energy_arrangement',
+  arrangementDynamics: 0.7,
 
   colorSchemeId: 'obsidian_amber',
   customTextColor: '#F9FAFB',

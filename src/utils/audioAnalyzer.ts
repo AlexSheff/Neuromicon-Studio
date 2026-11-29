@@ -6,6 +6,7 @@ import {
   MediaBinItem,
   SlideTransitionType,
   StudioConfig,
+  SyncAnalysisMode,
   VisualMediaState,
 } from '../types/studio';
 import { Radix2FFT } from './fft';
@@ -1880,11 +1881,12 @@ export interface BeatAlignedClipPlan {
   suggestedTransition: SlideTransitionType;
   suggestedScaleStart: number;
   suggestedScaleEnd: number;
+  cutImpact?: number;
 }
 
 /**
- * Aligns every clip's duration, outgoing transition, and optional gentle motion keyframes
- * to musical beats & melodic phrase turns across [0..clipDuration], strictly <= clipDuration.
+ * Aligns every clip's duration, outgoing transition, and subtle micro-dynamics
+ * to musical beats, arrangement sections, vocals/melody, and volume envelope across [0..clipDuration].
  */
 export function computeAutoBeatAlignedClips(
   clipCount: number,
@@ -1894,10 +1896,16 @@ export function computeAutoBeatAlignedClips(
   trimStart: number,
   mode: BeatSyncMode = 'fit_track',
   monoData?: Float32Array,
-  sampleRate?: number
+  sampleRate?: number,
+  options?: {
+    syncAnalysisMode?: SyncAnalysisMode;
+    arrangementDynamics?: number;
+  }
 ): BeatAlignedClipPlan[] {
   if (clipCount <= 0 || clipDuration < 0.4) return [];
   const beatSec = beatGrid.beatSec > 0.2 && beatGrid.beatSec < 1.5 ? beatGrid.beatSec : 0.5;
+  const syncMode: SyncAnalysisMode = options?.syncAnalysisMode ?? 'energy_arrangement';
+  const dynamics = Math.max(0, Math.min(1, options?.arrangementDynamics ?? 0.7));
   const rhythmicTransitions: SlideTransitionType[] = [
     'cut',
     'cut',
@@ -1907,28 +1915,60 @@ export function computeAutoBeatAlignedClips(
     'wipe_right',
   ];
 
-  const makeMotionAndTrans = (idx: number, dur: number): BeatAlignedClipPlan => {
-    const tr = rhythmicTransitions[idx % rhythmicTransitions.length];
+  const makeMotionAndTrans = (
+    idx: number,
+    dur: number,
+    impact = 0.5,
+    section: MusicalSectionType = 'verse',
+    vocalProm = 0.35
+  ): BeatAlignedClipPlan => {
+    let tr: SlideTransitionType;
+    if (syncMode === 'grid_only' || mode !== 'fit_track') {
+      tr = rhythmicTransitions[idx % rhythmicTransitions.length];
+    } else if (impact >= 0.7 || section === 'drop') {
+      tr = idx % 4 === 2 && dur >= 1.1 ? 'zoom_cross' : 'cut';
+    } else if (
+      section === 'intro' ||
+      section === 'beatless' ||
+      section === 'outro' ||
+      (vocalProm >= 0.58 && impact < 0.55)
+    ) {
+      tr = 'crossfade';
+    } else {
+      tr = impact >= 0.56 ? (idx % 3 === 1 ? 'zoom_cross' : 'cut') : rhythmicTransitions[idx % rhythmicTransitions.length];
+    }
+
     const isDissolve = tr === 'crossfade';
+    const isCalm = section === 'intro' || section === 'beatless' || section === 'outro';
     const idealTrans =
       tr === 'cut'
         ? 0
-        : Math.max(
-            0.09,
-            Math.min(
-              isDissolve ? 0.26 : 0.14,
-              beatSec * (isDissolve ? 0.48 : 0.26),
-              dur * 0.22
-            )
-          );
-    // Keep short beat clips static to avoid zoom bounce; allow gentle drift only on holds >= 2.2s
-    const scaleSpan = dur >= 2.2 ? 1.018 : 1.0;
+        : tr === 'zoom_cross'
+          ? Number(Math.max(0.11, Math.min(0.18, beatSec * 0.32, dur * 0.22)).toFixed(3))
+          : isDissolve
+            ? Number(
+                Math.max(
+                  0.16,
+                  Math.min(isCalm ? 0.58 : 0.38, beatSec * (isCalm ? 0.95 : 0.65), dur * 0.28)
+                ).toFixed(3)
+              )
+            : Number(Math.max(0.09, Math.min(0.14, beatSec * 0.26, dur * 0.22)).toFixed(3));
+
+    // Keep ultra-short beat punches static to prevent bounce; scale gentle push-in with cutImpact
+    const scaleSpan =
+      dur >= 1.8
+        ? Number((1.028 + Math.max(0, Math.min(1, impact)) * 0.032).toFixed(3))
+        : dur >= 1.25
+          ? 1.02
+          : 1.0;
+
     return {
       durationSec: Number(dur.toFixed(3)),
-      transitionDurationSec: Number(idealTrans.toFixed(3)),
+      transitionDurationSec: idealTrans,
       suggestedTransition: tr,
       suggestedScaleStart: 1.0,
       suggestedScaleEnd: scaleSpan,
+      cutImpact: Number(Math.max(0, Math.min(1, impact)).toFixed(3)),
     };
   };
 
@@ -1961,7 +2001,7 @@ export function computeAutoBeatAlignedClips(
         targetEnd = Math.min(clipDuration, cursor + Math.max(0.5, Math.min(30, beatSec * beatMult)));
       }
       const d = Number(Math.max(0.4, Math.min(30, targetEnd - cursor)).toFixed(3));
-      plans.push(makeMotionAndTrans(i, Math.min(d, remaining)));
+      plans.push(makeMotionAndTrans(i, Math.min(d, remaining), mode === 'beats_1' ? 0.8 : 0.5));
       cursor = Number((cursor + Math.min(d, remaining)).toFixed(3));
     }
     return plans;
@@ -1977,43 +2017,99 @@ export function computeAutoBeatAlignedClips(
   const uniqueGrid = Array.from(new Set(grid)).sort((a, b) => a - b);
 
   if (uniqueGrid.length > clipCount) {
-    // Score beats by transient onset, melodic/harmonic novelty, and 4/4 downbeat phase with dynamic phrasing
-    const accents =
-      monoData && monoData.length > 0 && sampleRate && sampleRate > 0
-        ? computeBeatMusicalAccents(uniqueGrid, trimStart, monoData, sampleRate)
-        : null;
     const downbeatShift = beatGrid.downbeatOffset ?? 0;
-    const step = (uniqueGrid.length - 1) / clipCount;
-    const searchRad = Math.max(2, Math.min(6, Math.round(step * 0.45)));
+    const structure =
+      syncMode === 'energy_arrangement'
+        ? analyzeMusicalStructure(
+            uniqueGrid,
+            trimStart,
+            clipDuration,
+            monoData,
+            sampleRate,
+            downbeatShift
+          )
+        : null;
+    const sectionBoundaries = new Set<number>();
+    if (structure) {
+      for (const seg of structure.segments) {
+        if (seg.beatStartIdx > 0) sectionBoundaries.add(seg.beatStartIdx);
+      }
+      for (const db of structure.dropImpactBeats) {
+        if (db > 0) sectionBoundaries.add(db);
+      }
+    }
+
+    // Weight beats along timeline so calm sections receive wider time slices and drops receive shorter slices
+    const beatWeights = new Array<number>(uniqueGrid.length - 1).fill(1);
+    if (structure && syncMode === 'energy_arrangement' && dynamics > 0.02) {
+      for (let b = 0; b < beatWeights.length; b++) {
+        const sec = structure.beatSections[b] ?? 'verse';
+        const e = structure.phraseEnergy[b] ?? 0.5;
+        let mult = 1;
+        if (sec === 'intro' || sec === 'beatless' || sec === 'outro') {
+          mult = 0.55;
+        } else if (sec === 'buildup') {
+          mult = 1.15;
+        } else if (sec === 'drop' || e >= 0.68) {
+          mult = 1.48;
+        }
+        beatWeights[b] = 1 + (mult - 1) * dynamics;
+      }
+    }
+    const totalWeight = beatWeights.reduce((s, w) => s + w, 0) || 1;
+    const cutBeatIndices: number[] = [0];
     const cutPoints: number[] = [0];
     let prevSegDur = -1;
 
     for (let i = 1; i < clipCount; i++) {
+      const prevIdx = cutBeatIndices[cutBeatIndices.length - 1];
       const prev = cutPoints[cutPoints.length - 1];
       const remBeats = uniqueGrid.length - 1;
+      const desiredWeight = (i / clipCount) * totalWeight;
+      let accW = 0;
+      let weightedIdx = i;
+      for (let b = 0; b < beatWeights.length; b++) {
+        accW += beatWeights[b];
+        if (accW >= desiredWeight) {
+          weightedIdx = b + 1;
+          break;
+        }
+      }
       const targetIdx = Math.min(
         uniqueGrid.length - (clipCount - i),
-        Math.max(i, Math.round(i * step))
+        Math.max(prevIdx + 1, syncMode === 'grid_only' ? Math.round((i * (uniqueGrid.length - 1)) / clipCount) : weightedIdx)
       );
+      const stepEst = Math.max(2, (uniqueGrid.length - 1) / clipCount);
+      const searchRad = Math.max(2, Math.min(8, Math.round(stepEst * 0.5)));
       let chosenIdx = targetIdx;
       let bestScore = -1e9;
-      const minIdx = Math.max(i, targetIdx - searchRad);
+      const minIdx = Math.max(prevIdx + 1, targetIdx - searchRad);
       const maxIdx = Math.min(uniqueGrid.length - (clipCount - i), targetIdx + searchRad);
       for (let cIdx = minIdx; cIdx <= maxIdx; cIdx++) {
         const candTime = uniqueGrid[cIdx];
         const segDur = candTime - prev;
-        if (segDur <= 0.45 || (clipDuration - candTime) < 0.4 * (clipCount - i)) continue;
-        const barBonus = ((cIdx - downbeatShift) % 4 + 4) % 4 === 0 ? 0.26 : cIdx % 2 === 0 ? 0.08 : 0;
-        const musicalScore = accents
-          ? (accents.onsetAccent[cIdx] ?? 0.4) * 0.45 +
-            (accents.melodicNovelty[cIdx] ?? 0.35) * 0.55
-          : 0.4;
-        const distPenalty = (Math.abs(cIdx - targetIdx) / Math.max(1, searchRad)) * 0.16;
+        if (segDur <= 0.45 || clipDuration - candTime < 0.4 * (clipCount - i)) continue;
+        const barBonus = ((cIdx - downbeatShift) % 4 + 4) % 4 === 0 ? 0.34 : cIdx % 2 === 0 ? 0.1 : 0;
+        const sectionBonus = sectionBoundaries.has(cIdx) ? 0.48 * dynamics : 0;
+        const strength =
+          structure?.beatStrength?.[cIdx] ??
+          ((structure?.onsetAccent[cIdx] ?? 0.45) * 0.55 + (structure?.melodicNovelty[cIdx] ?? 0.35) * 0.45);
+        const vocalNovel =
+          (structure?.vocalMelodyFlux?.[cIdx] ?? 0.35) * 0.4 +
+          (structure?.melodicNovelty[cIdx] ?? 0.35) * 0.6;
+        const musicalScore =
+          syncMode === 'grid_only'
+            ? 0.25
+            : (strength * 0.6 + vocalNovel * 0.4) * (0.45 + dynamics * 0.55);
+        const distPenalty = (Math.abs(cIdx - targetIdx) / Math.max(1, searchRad)) * 0.18;
         const uniformPenalty =
-          prevSegDur > 0 && Math.abs(segDur - prevSegDur) < beatSec * 0.6 && searchRad >= 2
-            ? 0.14
+          syncMode === 'energy_arrangement' &&
+          prevSegDur > 0 &&
+          Math.abs(segDur - prevSegDur) < beatSec * 0.55 &&
+          searchRad >= 2
+            ? 0.12 * dynamics
             : 0;
-        const totalScore = musicalScore + barBonus - distPenalty - uniformPenalty;
+        const totalScore = sectionBonus + barBonus + musicalScore - distPenalty - uniformPenalty;
         if (totalScore > bestScore && cIdx < remBeats) {
           bestScore = totalScore;
           chosenIdx = cIdx;
@@ -2025,13 +2121,24 @@ export function computeAutoBeatAlignedClips(
           ? Math.min(clipDuration - 0.4 * (clipCount - i), candidate)
           : Number((prev + Math.max(0.45, Math.min(beatSec, (clipDuration - prev) / (clipCount - i + 1)))).toFixed(3));
       prevSegDur = nextCut - prev;
+      cutBeatIndices.push(chosenIdx);
       cutPoints.push(nextCut);
     }
     cutPoints.push(clipDuration);
 
     return Array.from({ length: clipCount }, (_, i) => {
       const rawDur = Math.max(0.4, Math.min(30, cutPoints[i + 1] - cutPoints[i]));
-      return makeMotionAndTrans(i, rawDur);
+      const bStart = cutBeatIndices[i] ?? 0;
+      const bEnd = i + 1 < cutBeatIndices.length ? cutBeatIndices[i + 1] : uniqueGrid.length - 1;
+      const sec = structure?.beatSections[bStart] ?? 'verse';
+      const endStrength =
+        structure?.beatStrength?.[bEnd] ??
+        structure?.onsetAccent[bEnd] ??
+        0.5;
+      const endNovelty = structure?.structuralNovelty?.[bEnd] ?? 0.3;
+      const impact = Math.max(endStrength, endNovelty * 0.85);
+      const vocalProm = structure?.vocalPresence?.[bStart] ?? 0.35;
+      return makeMotionAndTrans(i, rawDur, impact, sec, vocalProm);
     });
   }
 
@@ -2575,6 +2682,32 @@ export interface TrackStructureAnalysis {
   energySlope: number[];
   dropImpactBeats: number[];
   beatlessMelodicCues: number[];
+  beatStrength?: number[];
+  subBassFlux?: number[];
+  vocalMelodyFlux?: number[];
+  highTransientFlux?: number[];
+  vocalPresence?: number[];
+  structuralNovelty?: number[];
+  shortRmsEnvelope?: number[];
+  shortRmsStepSec?: number;
+  smoothedEnergyCurve?: number[];
+}
+
+export interface AudioAnalysisMap extends TrackStructureAnalysis {
+  bpm: number;
+  beatSec: number;
+  beatTimes: number[];
+  downbeatIndices: number[];
+  manualBeatTimes: number[];
+  beatStrength: number[];
+  subBassFlux: number[];
+  vocalMelodyFlux: number[];
+  highTransientFlux: number[];
+  vocalPresence: number[];
+  structuralNovelty: number[];
+  shortRmsEnvelope: number[];
+  shortRmsStepSec: number;
+  smoothedEnergyCurve: number[];
 }
 
 export function createSeededRng(seed: number): () => number {
@@ -2625,6 +2758,8 @@ export interface AutoClipGenerateConfig {
   excludeEdgeSec?: number;
   mediaPriority?: AutoClipMediaPriority;
   allowReuseWhenExhausted?: boolean;
+  syncAnalysisMode?: SyncAnalysisMode;
+  arrangementDynamics?: number;
   variationSeed?: number;
 }
 
@@ -2952,22 +3087,57 @@ function normalizeScores01(arr: number[]): number[] {
 }
 
 /**
- * Computes per-beat onset transient accent [0..1] and FFT-based melodic/harmonic novelty [0..1]
- * across beats so cut points lock onto both rhythmic kicks/snares and pitch/chord shifts.
+ * Computes per-beat onset transient accent [0..1], 3-band spectral flux
+ * (20–150 Hz sub-bass/kick, 150 Hz–2 kHz vocals & melody, 2–12 kHz high transients),
+ * vocal prominence, composite beatStrength [0..1], and Self-Similarity Matrix structural novelty [0..1].
  */
 export function computeBeatMusicalAccents(
   beatTimes: number[],
   trimStart: number,
   monoData?: Float32Array,
   sampleRate?: number
-): { onsetAccent: number[]; melodicNovelty: number[] } {
+): {
+  onsetAccent: number[];
+  melodicNovelty: number[];
+  subBassFlux: number[];
+  vocalMelodyFlux: number[];
+  highTransientFlux: number[];
+  vocalPresence: number[];
+  beatStrength: number[];
+  structuralNovelty: number[];
+} {
   const count = beatTimes.length;
-  if (count === 0) return { onsetAccent: [], melodicNovelty: [] };
+  if (count === 0) {
+    return {
+      onsetAccent: [],
+      melodicNovelty: [],
+      subBassFlux: [],
+      vocalMelodyFlux: [],
+      highTransientFlux: [],
+      vocalPresence: [],
+      beatStrength: [],
+      structuralNovelty: [],
+    };
+  }
 
   if (!monoData || monoData.length === 0 || !sampleRate || sampleRate <= 0) {
+    const onsetAccent = beatTimes.map((_, i) => (i % 4 === 0 ? 0.95 : i % 2 === 0 ? 0.65 : 0.35));
+    const melodicNovelty = beatTimes.map((_, i) => (i % 8 === 0 ? 0.9 : i % 4 === 0 ? 0.6 : 0.25));
+    const subBassFlux = beatTimes.map((_, i) => (i % 4 === 0 ? 0.9 : i % 2 === 0 ? 0.55 : 0.3));
+    const vocalMelodyFlux = melodicNovelty;
+    const highTransientFlux = beatTimes.map((_, i) => (i % 2 === 1 ? 0.72 : 0.45));
+    const vocalPresence = beatTimes.map(() => 0.45);
+    const beatStrength = onsetAccent.map((o, i) => Math.max(o, melodicNovelty[i] * 0.85));
+    const structuralNovelty = beatTimes.map((_, i) => (i > 0 && i % 16 === 0 ? 0.88 : i % 8 === 0 ? 0.48 : 0.15));
     return {
-      onsetAccent: beatTimes.map((_, i) => (i % 4 === 0 ? 0.95 : i % 2 === 0 ? 0.65 : 0.35)),
-      melodicNovelty: beatTimes.map((_, i) => (i % 8 === 0 ? 0.9 : i % 4 === 0 ? 0.6 : 0.25)),
+      onsetAccent,
+      melodicNovelty,
+      subBassFlux,
+      vocalMelodyFlux,
+      highTransientFlux,
+      vocalPresence,
+      beatStrength,
+      structuralNovelty,
     };
   }
 
@@ -2975,6 +3145,8 @@ export function computeBeatMusicalAccents(
   const fft = new Radix2FFT(ACCENT_FFT_SIZE);
   const slice = new Float32Array(ACCENT_FFT_SIZE);
   const mags = new Float32Array(ACCENT_FFT_SIZE >> 1);
+  const transMags = new Float32Array(ACCENT_FFT_SIZE >> 1);
+  const prevTransMags = new Float32Array(ACCENT_FFT_SIZE >> 1);
   const hann = new Float32Array(ACCENT_FFT_SIZE);
   for (let i = 0; i < ACCENT_FFT_SIZE; i++) {
     hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (ACCENT_FFT_SIZE - 1)));
@@ -2991,17 +3163,30 @@ export function computeBeatMusicalAccents(
   const minChromaBin = Math.max(1, Math.floor(75 / binHz));
   const maxChromaBin = Math.min(mags.length - 1, Math.ceil(maxChromaFreq / binHz));
 
+  // Explicit 3-band bin boundaries: 20-150 Hz (kick/sub), 150-2000 Hz (vocals/melody), 2000-12000 Hz (snare/hats)
+  const subLo = Math.max(1, Math.floor(20 / binHz));
+  const subHi = Math.min(mags.length - 1, Math.ceil(150 / binHz));
+  const vocLo = Math.max(subHi + 1, Math.floor(150 / binHz));
+  const vocHi = Math.min(mags.length - 1, Math.ceil(2000 / binHz));
+  const hiLo = Math.max(vocHi + 1, Math.floor(2000 / binHz));
+  const hiHi = Math.min(mags.length - 1, Math.ceil(Math.min(12000, sampleRate * 0.46) / binHz));
+
   const beatSpectra: Float32Array[] = new Array(count);
   const beatChromas: Float32Array[] = new Array(count);
   const rawOnset = new Array<number>(count).fill(0);
   const rawMelody = new Array<number>(count).fill(0);
+  const rawSubFlux = new Array<number>(count).fill(0);
+  const rawVocalFlux = new Array<number>(count).fill(0);
+  const rawHighFlux = new Array<number>(count).fill(0);
+  const rawVocalPresence = new Array<number>(count).fill(0);
+  const rawBeatStrength = new Array<number>(count).fill(0);
   const totalSamples = monoData.length;
 
   for (let i = 0; i < count; i++) {
     const bt = beatTimes[i];
     const centerSample = Math.max(0, Math.min(totalSamples - 1, Math.floor((trimStart + bt) * sampleRate)));
 
-    // 1. Transient jump across beat onset (±30ms pre vs post RMS delta)
+    // 1. Transient RMS jump across beat onset (±30ms pre vs post)
     const winSamp = Math.max(64, Math.floor(sampleRate * 0.03));
     const pre0 = Math.max(0, centerSample - winSamp);
     const post1 = Math.min(totalSamples, centerSample + winSamp);
@@ -3011,11 +3196,57 @@ export function computeBeatMusicalAccents(
     for (let s = centerSample; s < post1; s++) postSq += monoData[s] * monoData[s];
     const preRms = Math.sqrt(preSq / Math.max(1, centerSample - pre0));
     const postRms = Math.sqrt(postSq / Math.max(1, post1 - centerSample));
-    rawOnset[i] = Math.max(0, postRms - preRms * 0.8) + postRms * 0.35;
+    const rmsJump = Math.max(0, postRms - preRms * 0.8);
+    rawOnset[i] = rmsJump + postRms * 0.35;
 
-    // 2. Melodic chroma + harmonic spectrum inside the beat body (+40ms after transient)
+    // 1b. Transient FFT centered slightly past attack (+20ms) for 3-band spectral flux
+    const tCenter = Math.max(0, Math.floor((trimStart + bt + 0.018) * sampleRate) - (ACCENT_FFT_SIZE >> 1));
+    for (let k = 0; k < ACCENT_FFT_SIZE; k++) {
+      const idx = tCenter + k;
+      slice[k] = (idx < totalSamples ? monoData[idx] : 0) * hann[k];
+    }
+    fft.computeMagnitudes(slice, transMags);
+
+    let subF = 0;
+    let vocF = 0;
+    let hiF = 0;
+    let subE = 0;
+    let vocE = 0;
+    let hiE = 0;
+    for (let k = subLo; k <= subHi; k++) {
+      const m = Math.log1p(10 * transMags[k]);
+      subE += m;
+      if (i > 0) subF += Math.max(0, m - prevTransMags[k]);
+    }
+    for (let k = vocLo; k <= vocHi; k++) {
+      const m = Math.log1p(10 * transMags[k]);
+      vocE += m;
+      if (i > 0) vocF += Math.max(0, m - prevTransMags[k]);
+    }
+    for (let k = hiLo; k <= hiHi; k++) {
+      const m = Math.log1p(10 * transMags[k]);
+      hiE += m;
+      if (i > 0) hiF += Math.max(0, m - prevTransMags[k]);
+    }
+    for (let k = 0; k < transMags.length; k++) {
+      prevTransMags[k] = Math.log1p(10 * transMags[k]);
+    }
+
+    const subMeanF = subF / Math.max(1, subHi - subLo + 1);
+    const vocMeanF = vocF / Math.max(1, vocHi - vocLo + 1);
+    const hiMeanF = hiF / Math.max(1, hiHi - hiLo + 1);
+    const subMeanE = subE / Math.max(1, subHi - subLo + 1);
+    const vocMeanE = vocE / Math.max(1, vocHi - vocLo + 1);
+    const hiMeanE = hiE / Math.max(1, hiHi - hiLo + 1);
+
+    rawSubFlux[i] = subMeanF * 0.65 + subMeanE * 0.35;
+    rawVocalFlux[i] = vocMeanF * 0.72 + vocMeanE * 0.28;
+    rawHighFlux[i] = hiMeanF * 0.75 + hiMeanE * 0.25;
+    rawVocalPresence[i] = vocMeanE / Math.max(0.05, subMeanE * 0.45 + vocMeanE + hiMeanE * 0.65);
+
+    // 2. Melodic chroma + harmonic spectrum inside beat body (vocals + sustained notes)
     const segNext = i + 1 < count ? beatTimes[i + 1] : bt + 0.5;
-    const bodyCenterTime = trimStart + bt + Math.min(0.12, Math.max(0.02, (segNext - bt) * 0.35));
+    const bodyCenterTime = trimStart + bt + Math.min(0.14, Math.max(0.025, (segNext - bt) * 0.35));
     const sStart = Math.max(0, Math.floor(bodyCenterTime * sampleRate) - (ACCENT_FFT_SIZE >> 1));
     for (let k = 0; k < ACCENT_FFT_SIZE; k++) {
       const idx = sStart + k;
@@ -3040,14 +3271,15 @@ export function computeBeatMusicalAccents(
     for (let b = 0; b < BANDS; b++) bands[b] *= invNorm;
     beatSpectra[i] = bands;
 
-    // 12-semitone Pitch-Class Chroma for chord/melody harmonic turn sensitivity
+    // 12-semitone Pitch-Class Chroma (weighted toward 150Hz-2kHz vocal/melody register)
     const chroma = new Float32Array(CHROMA);
     for (let k = minChromaBin; k <= maxChromaBin; k++) {
       const freq = k * binHz;
       if (freq <= 0) continue;
       const semitone = Math.round(12 * Math.log2(freq / 440));
       const pitchClass = ((semitone % 12) + 12) % 12;
-      chroma[pitchClass] += mags[k];
+      const vocalWeight = freq >= 150 && freq <= 2000 ? 1.35 : 0.85;
+      chroma[pitchClass] += mags[k] * vocalWeight;
     }
     let cNorm = 1e-6;
     for (let c = 0; c < CHROMA; c++) cNorm += chroma[c] * chroma[c];
@@ -3061,7 +3293,7 @@ export function computeBeatMusicalAccents(
       let melodicShift = 0;
       for (let b = 0; b < BANDS; b++) {
         cos += bands[b] * prev[b];
-        const w = b >= 4 && b <= 20 ? 1.4 : 0.6;
+        const w = b >= 5 && b <= 19 ? 1.45 : 0.55;
         melodicShift += Math.abs(bands[b] - prev[b]) * w;
       }
       const prevChroma = beatChromas[i - 1];
@@ -3071,13 +3303,70 @@ export function computeBeatMusicalAccents(
       }
       const specChange = Math.max(0, 1 - cos) * 0.6 + melodicShift * 0.4;
       const chromaChange = Math.max(0, 1 - chromaCos);
-      rawMelody[i] = chromaChange * 0.55 + specChange * 0.45;
+      rawMelody[i] = chromaChange * 0.45 + specChange * 0.3 + rawVocalFlux[i] * 0.25;
+    }
+
+    rawBeatStrength[i] =
+      rmsJump * 1.15 +
+      rawSubFlux[i] * 0.42 +
+      rawVocalFlux[i] * 0.28 +
+      rawHighFlux[i] * 0.3;
+  }
+
+  // 3. Self-Similarity Matrix (SSM) Checkerboard Novelty for Arrangement Boundaries
+  const rawStructural = new Array<number>(count).fill(0);
+  if (count >= 8) {
+    const halfW = Math.min(8, Math.max(3, Math.floor(count / 10)));
+    const simAt = (a: number, b: number): number => {
+      if (a < 0 || b < 0 || a >= count || b >= count) return 0;
+      const sA = beatSpectra[a];
+      const sB = beatSpectra[b];
+      const cA = beatChromas[a];
+      const cB = beatChromas[b];
+      let sCos = 0;
+      for (let k = 0; k < BANDS; k++) sCos += sA[k] * sB[k];
+      let cCos = 0;
+      for (let k = 0; k < CHROMA; k++) cCos += cA[k] * cB[k];
+      return sCos * 0.68 + cCos * 0.32;
+    };
+
+    for (let i = halfW; i < count - halfW; i++) {
+      let withinSum = 0;
+      let crossSum = 0;
+      let wWithin = 0;
+      let wCross = 0;
+      for (let u = -halfW; u < halfW; u++) {
+        const gu = Math.exp(-0.5 * (u / (halfW * 0.55)) * (u / (halfW * 0.55)));
+        for (let v = -halfW; v < halfW; v++) {
+          const gv = Math.exp(-0.5 * (v / (halfW * 0.55)) * (v / (halfW * 0.55)));
+          const w = gu * gv;
+          const s = simAt(i + u, i + v);
+          if ((u < 0 && v < 0) || (u >= 0 && v >= 0)) {
+            withinSum += s * w;
+            wWithin += w;
+          } else {
+            crossSum += s * w;
+            wCross += w;
+          }
+        }
+      }
+      const novelty = Math.max(
+        0,
+        (withinSum / Math.max(1e-4, wWithin)) - (crossSum / Math.max(1e-4, wCross))
+      );
+      rawStructural[i] = novelty;
     }
   }
 
   return {
     onsetAccent: normalizeScores01(rawOnset),
     melodicNovelty: normalizeScores01(rawMelody),
+    subBassFlux: normalizeScores01(rawSubFlux),
+    vocalMelodyFlux: normalizeScores01(rawVocalFlux),
+    highTransientFlux: normalizeScores01(rawHighFlux),
+    vocalPresence: normalizeScores01(rawVocalPresence),
+    beatStrength: normalizeScores01(rawBeatStrength),
+    structuralNovelty: normalizeScores01(rawStructural),
   };
 }
 
@@ -3104,8 +3393,9 @@ function subtractUsedIntervals(
 
 /**
  * Analyzes musical macro-structure along aligned beats: detects quiet intros,
- * no-beat ambient/breakdown pockets ('beatless'), rising crescendos/buildups ('buildup'),
+ * no-beat ambient/breakdown/vocal pockets ('beatless'), rising crescendos ('buildup'),
  * high-impact drop/chorus sections ('drop'), steady grooves ('verse'), and soft endings ('outro').
+ * Uses short-window RMS, 3-band spectral flux (incl. vocals/melody), and SSM structural novelty.
  */
 export function analyzeMusicalStructure(
   beatTimes: number[],
@@ -3127,6 +3417,15 @@ export function analyzeMusicalStructure(
     energySlope: [],
     dropImpactBeats: [],
     beatlessMelodicCues: [],
+    beatStrength: [],
+    subBassFlux: [],
+    vocalMelodyFlux: [],
+    highTransientFlux: [],
+    vocalPresence: [],
+    structuralNovelty: [],
+    shortRmsEnvelope: [],
+    shortRmsStepSec: 0.03,
+    smoothedEnergyCurve: [],
   };
   if (count === 0) return empty;
 
@@ -3137,12 +3436,22 @@ export function analyzeMusicalStructure(
     monoData,
     sampleRate
   );
-  const { onsetAccent, melodicNovelty } = computeBeatMusicalAccents(
-    beatTimes,
-    trimStart,
-    monoData,
-    sampleRate
-  );
+  const {
+    onsetAccent,
+    melodicNovelty,
+    subBassFlux,
+    vocalMelodyFlux,
+    highTransientFlux,
+    vocalPresence,
+    beatStrength,
+    structuralNovelty,
+  } = computeBeatMusicalAccents(beatTimes, trimStart, monoData, sampleRate);
+
+  // Short-window RMS (~30ms resolution) & ~1.5s smoothed energy envelope
+  const shortRmsStepSec = 0.03;
+  const envFrames = Math.max(8, Math.min(18000, Math.ceil(Math.max(0.5, targetLimit) / shortRmsStepSec)));
+  const shortRmsEnvelope = new Array<number>(envFrames).fill(0.45);
+  const smoothedEnergyCurve = new Array<number>(envFrames).fill(0.45);
 
   const rhythmicPulse = new Array<number>(count).fill(0.5);
   const subBassDrive = new Array<number>(count).fill(0.5);
@@ -3150,6 +3459,36 @@ export function analyzeMusicalStructure(
 
   if (hasAudioSignal && monoData && sampleRate) {
     const totalSamples = monoData.length;
+    const rawShortRms = new Array<number>(envFrames).fill(0);
+    const frameWin = Math.max(32, Math.floor(sampleRate * shortRmsStepSec));
+    for (let f = 0; f < envFrames; f++) {
+      const s0 = Math.max(0, Math.min(totalSamples - 1, Math.floor((trimStart + f * shortRmsStepSec) * sampleRate)));
+      const s1 = Math.min(totalSamples, s0 + frameWin);
+      const stride = Math.max(1, Math.floor((s1 - s0) / 48));
+      let sq = 0;
+      let n = 0;
+      for (let s = s0; s < s1; s += stride) {
+        const v = monoData[s];
+        sq += v * v;
+        n++;
+      }
+      rawShortRms[f] = Math.sqrt(sq / Math.max(1, n));
+    }
+    const normShort = normalizeScores01(rawShortRms);
+    for (let f = 0; f < envFrames; f++) shortRmsEnvelope[f] = normShort[f];
+    const smoothRad = Math.max(4, Math.round(0.75 / shortRmsStepSec)); // +-0.75s = 1.5s window
+    for (let f = 0; f < envFrames; f++) {
+      let acc = 0;
+      let w = 0;
+      const a0 = Math.max(0, f - smoothRad);
+      const a1 = Math.min(envFrames - 1, f + smoothRad);
+      for (let k = a0; k <= a1; k++) {
+        acc += normShort[k];
+        w++;
+      }
+      smoothedEnergyCurve[f] = w > 0 ? acc / w : 0.45;
+    }
+
     const rawPulse = new Array<number>(count).fill(0);
     const rawSub = new Array<number>(count).fill(0);
     const lowAlpha = Math.min(0.45, Math.max(0.03, (2 * Math.PI * 145) / sampleRate));
@@ -3194,8 +3533,12 @@ export function analyzeMusicalStructure(
       const atkRms = Math.sqrt(atkSq / Math.max(1, atkN));
       const bodyRms = Math.sqrt(bodySq / Math.max(1, bodyN));
       const ratio = atkRms / Math.max(0.008, bodyRms);
-      // Kick/snare pulse combines attack transient strength with sharp attack-over-sustain contrast
-      rawPulse[i] = atkRms * 0.52 + Math.max(0, ratio - 0.85) * 0.14 + (onsetAccent[i] ?? 0) * 0.25;
+      rawPulse[i] =
+        atkRms * 0.45 +
+        Math.max(0, ratio - 0.85) * 0.14 +
+        (onsetAccent[i] ?? 0) * 0.21 +
+        (subBassFlux[i] ?? 0) * 0.12 +
+        (highTransientFlux[i] ?? 0) * 0.08;
       rawSub[i] = Math.sqrt(lpSq / Math.max(1, atkN));
     }
 
@@ -3218,6 +3561,13 @@ export function analyzeMusicalStructure(
       subBassDrive[i] = w > 0 ? accS / w : 0.5;
     }
   } else {
+    for (let f = 0; f < envFrames; f++) {
+      const t = f * shortRmsStepSec;
+      const bIdx = Math.min(count - 1, Math.floor((t / Math.max(0.5, targetLimit)) * count));
+      const e = phraseEnergy[bIdx] ?? 0.5;
+      shortRmsEnvelope[f] = e;
+      smoothedEnergyCurve[f] = e;
+    }
     for (let i = 0; i < count; i++) {
       const e = phraseEnergy[i] ?? 0.5;
       rhythmicPulse[i] = Math.max(0.15, Math.min(0.95, e * 0.85 + (((i - barAnchorIdx) % 4 + 4) % 4 === 0 ? 0.15 : 0)));
@@ -3245,6 +3595,7 @@ export function analyzeMusicalStructure(
     const e = phraseEnergy[i] ?? 0.5;
     const pulse = rhythmicPulse[i] ?? 0.5;
     const bass = subBassDrive[i] ?? 0.5;
+    const voc = vocalPresence[i] ?? 0.35;
     const slope = energySlope[i] ?? 0;
     const fwdIdx = Math.min(count - 1, i + (isShort ? 3 : 6));
     const fwdEnergy = phraseEnergy[fwdIdx] ?? e;
@@ -3256,9 +3607,11 @@ export function analyzeMusicalStructure(
       rawSections[i] = 'outro';
     } else if (
       hasAudioSignal &&
-      ((pulse < 0.24 && bass < 0.34) || (e < 0.26 && pulse < 0.35))
+      ((pulse < 0.24 && bass < 0.34) ||
+        (e < 0.26 && pulse < 0.35) ||
+        (voc >= 0.72 && bass < 0.28 && pulse < 0.32))
     ) {
-      // Quiet or beatless breakdown / ambient vocal pocket
+      // Quiet, beatless breakdown, or ambient vocal pocket
       rawSections[i] = 'beatless';
     } else if (
       ((slope >= 0.032 && fwdEnergy - e >= 0.14 && fwdEnergy >= 0.58 && e < 0.78) ||
@@ -3280,7 +3633,7 @@ export function analyzeMusicalStructure(
     }
   }
 
-  // Smoothing hysteresis so sections dwell cleanly for at least ~1-2 bars instead of flickering
+  // Smoothing hysteresis with SSM boundary preservation so sections align to structural shifts cleanly
   const beatSections: MusicalSectionType[] = [...rawSections];
   const radius = isShort ? 1 : 2;
   for (let i = 0; i < count; i++) {
@@ -3328,6 +3681,20 @@ export function analyzeMusicalStructure(
     runStart = runEnd;
   }
 
+  // Snap major section transitions cleanly onto strong downbeat (Beat 1) within +-1 beat when safe
+  const isDownbeat = (idx: number) => ((idx - barAnchorIdx) % 4 + 4) % 4 === 0;
+  if (count >= 12) {
+    for (let i = 2; i < count - 2; i++) {
+      if (beatSections[i] !== beatSections[i - 1] && !isDownbeat(i)) {
+        if (isDownbeat(i - 1) && (structuralNovelty[i - 1] ?? 0) >= (structuralNovelty[i] ?? 0) * 0.75) {
+          beatSections[i - 1] = beatSections[i];
+        } else if (isDownbeat(i + 1) && beatSections[i + 1] === beatSections[i]) {
+          beatSections[i] = beatSections[i - 1];
+        }
+      }
+    }
+  }
+
   // Group into contiguous segments
   const segments: MusicalSectionSegment[] = [];
   let segStart = 0;
@@ -3355,20 +3722,20 @@ export function analyzeMusicalStructure(
     segStart = segEnd;
   }
 
-  // Detect true drop impact beats & beatless melodic cues
+  // Detect true drop impact beats & beatless melodic/vocal cues
   const dropImpactBeats: number[] = [];
   for (let i = 1; i < count; i++) {
     const prevSec = beatSections[i - 1];
     const curSec = beatSections[i];
     const dE = (phraseEnergy[i] ?? 0.5) - (phraseEnergy[Math.max(0, i - 4)] ?? 0.5);
     const dPulse = (rhythmicPulse[i] ?? 0.5) - (rhythmicPulse[Math.max(0, i - 3)] ?? 0.5);
-    const isDropEntry =
-      curSec === 'drop' && prevSec !== 'drop';
+    const isDropEntry = curSec === 'drop' && prevSec !== 'drop';
+    const isStructuralShift = (structuralNovelty[i] ?? 0) >= 0.72 && (beatStrength[i] ?? 0) >= 0.65;
     const isBarImpact =
-      ((i - barAnchorIdx) % 4 + 4) % 4 === 0 &&
+      isDownbeat(i) &&
       curSec === 'drop' &&
-      (dE >= 0.22 || dPulse >= 0.28) &&
-      (onsetAccent[i] ?? 0) >= 0.62;
+      (dE >= 0.22 || dPulse >= 0.28 || isStructuralShift) &&
+      (beatStrength[i] ?? onsetAccent[i] ?? 0) >= 0.62;
     if (isDropEntry || isBarImpact) {
       if (dropImpactBeats.length === 0 || i - dropImpactBeats[dropImpactBeats.length - 1] >= 4) {
         dropImpactBeats.push(i);
@@ -3381,11 +3748,10 @@ export function analyzeMusicalStructure(
     if (beatSections[i] !== 'beatless' && beatSections[i] !== 'intro' && beatSections[i] !== 'outro') {
       continue;
     }
-    const m = melodicNovelty[i] ?? 0;
-    const isLocalPeak =
-      m >= 0.52 &&
-      m >= (melodicNovelty[i - 1] ?? 0) &&
-      m >= (melodicNovelty[i + 1] ?? 0);
+    const m = Math.max(melodicNovelty[i] ?? 0, vocalMelodyFlux[i] ?? 0);
+    const mPrev = Math.max(melodicNovelty[i - 1] ?? 0, vocalMelodyFlux[i - 1] ?? 0);
+    const mNext = Math.max(melodicNovelty[i + 1] ?? 0, vocalMelodyFlux[i + 1] ?? 0);
+    const isLocalPeak = m >= 0.52 && m >= mPrev && m >= mNext;
     if (
       isLocalPeak &&
       (beatlessMelodicCues.length === 0 ||
@@ -3406,6 +3772,81 @@ export function analyzeMusicalStructure(
     energySlope,
     dropImpactBeats,
     beatlessMelodicCues,
+    beatStrength,
+    subBassFlux,
+    vocalMelodyFlux,
+    highTransientFlux,
+    vocalPresence,
+    structuralNovelty,
+    shortRmsEnvelope,
+    shortRmsStepSec,
+    smoothedEnergyCurve,
+  };
+}
+
+/**
+ * Builds a unified AudioAnalysisMap combining calibrated BPM/beat grid, highest-priority
+ * manual beat markers, short/smoothed RMS envelopes, 3-band spectral flux (incl. vocals/melody),
+ * and SSM arrangement segmentation.
+ */
+export function buildAudioAnalysisMap(
+  beatGrid: TrackBeatGrid,
+  manualMarkersAbs: number[],
+  trimStart: number,
+  clipDuration: number,
+  monoData?: Float32Array,
+  sampleRate?: number
+): AudioAnalysisMap {
+  const beatSec = beatGrid.beatSec > 0.2 && beatGrid.beatSec < 1.5 ? beatGrid.beatSec : 0.5;
+  const manualBeatTimes = manualMarkersAbs
+    .map((m) => Number((m - trimStart).toFixed(3)))
+    .filter((t) => t > 0.05 && t < clipDuration - 0.05)
+    .sort((a, b) => a - b);
+
+  const rawGridBeats = beatGrid.beats.filter((b) => b > 0.04 && b < clipDuration - 0.04);
+  const merged = [0, ...rawGridBeats];
+  for (const mt of manualBeatTimes) {
+    const existingNear = merged.findIndex((b) => Math.abs(b - mt) <= Math.min(0.14, beatSec * 0.28));
+    if (existingNear >= 0) {
+      merged[existingNear] = mt;
+    } else {
+      merged.push(mt);
+    }
+  }
+  const beatTimes = Array.from(new Set(merged.map((b) => Number(b.toFixed(3))))).sort((a, b) => a - b);
+  const barAnchorIdx = beatGrid.downbeatOffset ?? 0;
+  const downbeatIndices: number[] = [];
+  for (let i = 0; i < beatTimes.length; i++) {
+    if (((i - barAnchorIdx) % 4 + 4) % 4 === 0) {
+      downbeatIndices.push(i);
+    }
+  }
+
+  const structure = analyzeMusicalStructure(
+    beatTimes,
+    trimStart,
+    clipDuration,
+    monoData,
+    sampleRate,
+    barAnchorIdx
+  );
+
+  return {
+    ...structure,
+    bpm: beatGrid.bpm,
+    beatSec,
+    beatTimes,
+    downbeatIndices,
+    manualBeatTimes,
+    beatStrength: structure.beatStrength ?? [],
+    subBassFlux: structure.subBassFlux ?? [],
+    vocalMelodyFlux: structure.vocalMelodyFlux ?? [],
+    highTransientFlux: structure.highTransientFlux ?? [],
+    vocalPresence: structure.vocalPresence ?? [],
+    structuralNovelty: structure.structuralNovelty ?? [],
+    shortRmsEnvelope: structure.shortRmsEnvelope ?? [],
+    shortRmsStepSec: structure.shortRmsStepSec ?? 0.03,
+    smoothedEnergyCurve: structure.smoothedEnergyCurve ?? [],
   };
 }
 
@@ -3446,6 +3887,8 @@ export function generateAutoClipPlan(
     hasAudio?: boolean;
     monoData?: Float32Array;
     sampleRate?: number;
+    syncAnalysisMode?: SyncAnalysisMode;
+    arrangementDynamics?: number;
     variationSeed?: number;
     rng?: () => number;
   } = {}
@@ -3474,6 +3917,10 @@ export function generateAutoClipPlan(
   const fillToTargetEnd = options.fillToTargetEnd ?? false;
   const hasAudio = options.hasAudio ?? true;
   const excludeEdgeSec = Math.max(0, options.excludeEdgeSec ?? 5);
+  const syncAnalysisMode: SyncAnalysisMode = options.syncAnalysisMode ?? 'energy_arrangement';
+  const isGridOnlySync = syncAnalysisMode === 'grid_only';
+  const arrangementDynamics = Math.max(0, Math.min(1, options.arrangementDynamics ?? 0.7));
+  const dynWeight = isGridOnlySync ? 0.12 : 0.35 + arrangementDynamics * 0.9;
   const rng =
     options.rng ??
     (options.variationSeed !== undefined ? createSeededRng(options.variationSeed) : Math.random);
@@ -3576,11 +4023,29 @@ export function generateAutoClipPlan(
     return best;
   };
 
-  const minSliceKeep = 0.35;
+  const minSliceKeep = 0.32;
   const slicePad = 0.08;
+  const secondaryEdgeRangesByKey = new Map<string, Array<[number, number]>>();
+  let secondaryEdgesUnlocked = false;
+  let activeRespectExclusions = true;
+
+  const getTaperedEdgeSec = (b: MediaBinItem): number => {
+    if (excludeEdgeSec <= 0) return 0;
+    if (b.defaultSourceStartSec !== undefined || b.defaultSourceEndSec !== undefined) {
+      return excludeEdgeSec;
+    }
+    const rawDur = Math.max(0.5, b.videoDuration ?? b.defaultDurationSec ?? 10);
+    if (rawDur < excludeEdgeSec * 2 + 4) return 0;
+    if (rawDur >= 28) return excludeEdgeSec;
+    if (rawDur >= 18) return Math.min(excludeEdgeSec, Number((rawDur * 0.14).toFixed(2)));
+    return Math.min(excludeEdgeSec, Number((rawDur * 0.085).toFixed(2)));
+  };
 
   const initPoolAndRanges = (respectExclusions: boolean): PoolAsset[] => {
+    activeRespectExclusions = respectExclusions;
     freeRangesByKey.clear();
+    secondaryEdgeRangesByKey.clear();
+    secondaryEdgesUnlocked = false;
     usedImageKeys.clear();
     if (respectExclusions) {
       for (const k of excludedImgKeys) usedImageKeys.add(k);
@@ -3593,7 +4058,8 @@ export function generateAutoClipPlan(
           assets.push({ kind: 'image', binItem: b, contentKey: cKey });
         }
       } else {
-        const safe = resolveSafeVideoSourceRange(b, excludeEdgeSec);
+        const effEdge = getTaperedEdgeSec(b);
+        const safe = resolveSafeVideoSourceRange(b, effEdge);
         const rate = Math.max(0.25, Math.min(4, b.defaultPlaybackRate ?? 1.0));
         if (!freeRangesByKey.has(cKey)) {
           const baseRange: [number, number] = [safe.sourceStartSec, safe.sourceEndSec];
@@ -3606,9 +4072,36 @@ export function generateAutoClipPlan(
                 : [];
           freeRangesByKey.set(cKey, ranges);
           seqCursorByKey.set(cKey, ranges.length > 0 ? ranges[0][0] : safe.sourceStartSec);
+
+          // Preserve trimmed outer edges as secondary non-overlapping slices to unlock if primary interior slices run out
+          if (
+            b.defaultSourceStartSec === undefined &&
+            b.defaultSourceEndSec === undefined &&
+            effEdge > 0
+          ) {
+            const outer: Array<[number, number]> = [];
+            const leftOuterEnd = Number((safe.sourceStartSec - slicePad).toFixed(2));
+            if (leftOuterEnd >= 0.45) outer.push([0, leftOuterEnd]);
+            const rightOuterStart = Number((safe.sourceEndSec + slicePad).toFixed(2));
+            if (safe.rawDurationSec - rightOuterStart >= 0.45) {
+              outer.push([rightOuterStart, Number(safe.rawDurationSec.toFixed(2))]);
+            }
+            const cleanOuter: Array<[number, number]> = [];
+            for (const oRange of outer) {
+              const filtered =
+                excluded.length > 0
+                  ? subtractUsedIntervals(oRange, excluded, minSliceKeep)
+                  : [oRange];
+              cleanOuter.push(...filtered);
+            }
+            if (cleanOuter.length > 0) {
+              secondaryEdgeRangesByKey.set(cKey, cleanOuter);
+            }
+          }
         }
         const availRanges = freeRangesByKey.get(cKey) ?? [];
-        if (availRanges.length > 0) {
+        const hasOuterBackup = (secondaryEdgeRangesByKey.get(cKey) ?? []).length > 0;
+        if (availRanges.length > 0 || hasOuterBackup) {
           assets.push({
             kind: 'video',
             binItem: b,
@@ -3790,12 +4283,25 @@ export function generateAutoClipPlan(
     beatSections,
     dropImpactBeats,
     beatlessMelodicCues,
+    beatStrength = onsetAccent,
+    vocalMelodyFlux = melodicNovelty,
+    vocalPresence = new Array(beatTimes.length).fill(0.35),
+    structuralNovelty = new Array(beatTimes.length).fill(0),
   } = structure;
   const dropImpactSet = new Set(dropImpactBeats);
   const beatlessCueSet = new Set(beatlessMelodicCues);
 
   const isDownbeatIndex = (idx: number): boolean =>
     ((idx - barAnchorIdx) % 4 + 4) % 4 === 0;
+  const isSectionBoundaryIdx = (idx: number): boolean =>
+    idx > 0 && beatSections[idx] !== beatSections[idx - 1];
+  const computeCutImpactAtBeat = (idx: number, fallback = 0.5): number => {
+    const bs = beatStrength[idx] ?? onsetAccent[idx] ?? fallback;
+    const vm = Math.max(vocalMelodyFlux[idx] ?? fallback * 0.8, melodicNovelty[idx] ?? fallback * 0.8);
+    const sn = structuralNovelty[idx] ?? 0;
+    const boundaryBoost = isSectionBoundaryIdx(idx) ? 0.16 : 0;
+    return Math.max(0.15, Math.min(1, bs * 0.52 + vm * 0.28 + sn * 0.20 + boundaryBoost));
+  };
 
   // Compute run-level personality dials once via RNG when shouldShuffle=true so every
   // take/regeneration produces a noticeably different montage arc and pacing pattern.
@@ -3819,23 +4325,34 @@ export function generateAutoClipPlan(
     section: MusicalSectionType;
   } => {
     const rawEnergy = phraseEnergy[bIdx] ?? 0.5;
-    const energy = Math.max(0, Math.min(1, rawEnergy + takeEnergyBias * 0.5));
-    const section = beatSections[bIdx] ?? 'verse';
-    const curOnset = onsetAccent[bIdx] ?? 0.5;
-    const curMelody = melodicNovelty[bIdx] ?? 0.4;
-    const hitStrength = curOnset * 0.55 + curMelody * 0.45;
+    const energy = isGridOnlySync
+      ? 0.5
+      : Math.max(0, Math.min(1, rawEnergy + takeEnergyBias * 0.5));
+    const section: MusicalSectionType = isGridOnlySync ? 'verse' : beatSections[bIdx] ?? 'verse';
+    const curOnset = beatStrength[bIdx] ?? onsetAccent[bIdx] ?? 0.5;
+    const curMelody = Math.max(vocalMelodyFlux[bIdx] ?? 0.4, melodicNovelty[bIdx] ?? 0.4);
+    const hitStrength = isGridOnlySync ? 0.5 : curOnset * 0.58 + curMelody * 0.42;
     const isShortSpan = totalSpanSec < 26;
     const prevStep1 = recentSteps.length > 0 ? recentSteps[recentSteps.length - 1] : 0;
     const prevStep2 = recentSteps.length > 1 ? recentSteps[recentSteps.length - 2] : 0;
+    const prevStep3 = recentSteps.length > 2 ? recentSteps[recentSteps.length - 3] : 0;
 
-    // Locate next upcoming drop impact beat within the next maxClipBound window so long holds
-    // land right onto the drop downbeat instead of overshooting across it.
+    // Locate next upcoming drop impact beat & major section boundary within the next maxClipBound window
+    // so long holds land cleanly onto structural transitions instead of overshooting across them.
     let nextDropDelta = -1;
+    let nextBoundaryDelta = -1;
     for (let d = 1; d <= 20 && bIdx + d < beatTimes.length; d++) {
-      if (dropImpactSet.has(bIdx + d)) {
+      if (nextDropDelta < 0 && dropImpactSet.has(bIdx + d)) {
         nextDropDelta = d;
-        break;
       }
+      if (
+        !isGridOnlySync &&
+        nextBoundaryDelta < 0 &&
+        (isSectionBoundaryIdx(bIdx + d) || (structuralNovelty[bIdx + d] ?? 0) >= 0.72)
+      ) {
+        nextBoundaryDelta = d;
+      }
+      if (nextDropDelta > 0 && (nextBoundaryDelta > 0 || isGridOnlySync)) break;
     }
     const isBuildupBeforeDrop =
       section === 'buildup' || (nextDropDelta > 0 && nextDropDelta <= 8 && section !== 'drop');
@@ -4049,10 +4566,19 @@ export function generateAutoClipPlan(
     );
     const candSet = new Set<number>(clampedPreferred);
 
-    // Ensure nextDropDelta can be landed directly without over-stretching short clips into giant holds
+    // Ensure nextDropDelta or major section boundary can be landed directly
     const maxDirectDropStep = isShortSpan ? Math.min(maxSteps, 8) : Math.min(maxSteps, 12);
     if (nextDropDelta >= minSteps && nextDropDelta <= maxDirectDropStep && rhythm !== 'beats_1') {
       candSet.add(nextDropDelta);
+    }
+    if (
+      !isGridOnlySync &&
+      arrangementDynamics >= 0.35 &&
+      nextBoundaryDelta >= minSteps &&
+      nextBoundaryDelta <= maxDirectDropStep &&
+      rhythm !== 'beats_1'
+    ) {
+      candSet.add(nextBoundaryDelta);
     }
 
     if (enforceBarGrid) {
@@ -4081,7 +4607,7 @@ export function generateAutoClipPlan(
       !(isShortSpan && rawEnergy >= 0.66 && rhythm === 'auto')
     ) {
       const barOrHalfBar = candidates.filter((s) => {
-        if (s === nextDropDelta) return true;
+        if (s === nextDropDelta || s === nextBoundaryDelta) return true;
         const nextIdx = Math.min(beatTimes.length - 1, bIdx + s);
         const halfBar = ((nextIdx - barAnchorIdx) % 2 + 2) % 2 === 0;
         return isDownbeatIndex(nextIdx) || (s === 6 && halfBar);
@@ -4112,30 +4638,39 @@ export function generateAutoClipPlan(
       }
       const idxA = Math.min(beatTimes.length - 1, bIdx + a);
       const idxB = Math.min(beatTimes.length - 1, bIdx + b);
-      const musicalA =
-        (onsetAccent[idxA] ?? 0.4) * 0.48 +
-        (melodicNovelty[idxA] ?? 0.35) * 0.52 +
-        (dropImpactSet.has(idxA) ? 0.55 : beatlessCueSet.has(idxA) ? 0.25 : 0);
-      const musicalB =
-        (onsetAccent[idxB] ?? 0.4) * 0.48 +
-        (melodicNovelty[idxB] ?? 0.35) * 0.52 +
-        (dropImpactSet.has(idxB) ? 0.55 : beatlessCueSet.has(idxB) ? 0.25 : 0);
+      const musicalScoreAt = (idx: number): number => {
+        if (isGridOnlySync) {
+          return isDownbeatIndex(idx) ? 0.45 : 0.15;
+        }
+        const bs = beatStrength[idx] ?? onsetAccent[idx] ?? 0.4;
+        const vm = Math.max(vocalMelodyFlux[idx] ?? 0.35, melodicNovelty[idx] ?? 0.35);
+        const sn = structuralNovelty[idx] ?? 0;
+        const boundaryTerm = isSectionBoundaryIdx(idx) ? 0.58 : sn >= 0.7 ? 0.38 : 0;
+        const impactTerm = dropImpactSet.has(idx) ? 0.58 : beatlessCueSet.has(idx) ? 0.28 : 0;
+        return (bs * 0.5 + vm * 0.5) * dynWeight + (boundaryTerm + impactTerm) * (0.65 + arrangementDynamics * 0.5);
+      };
+      const musicalA = musicalScoreAt(idxA);
+      const musicalB = musicalScoreAt(idxB);
 
       const skipPenalty = (stepLen: number): number => {
-        if (hasCustomBarMode || stepLen <= Math.max(2, minSteps)) return 0;
+        if (hasCustomBarMode || isGridOnlySync || stepLen <= Math.max(2, minSteps)) return 0;
         if (nextDropDelta > 0 && stepLen > nextDropDelta) {
-          return 0.75; // Never overshoot an incoming drop impact!
+          return 0.78; // Never overshoot an incoming drop impact!
+        }
+        if (nextBoundaryDelta > 0 && arrangementDynamics >= 0.45 && stepLen > nextBoundaryDelta) {
+          return 0.48 * dynWeight;
         }
         let maxDropJump = 0;
         for (let m = bIdx + Math.max(4, minSteps); m < Math.min(beatTimes.length - 1, bIdx + stepLen); m++) {
           const dE = (phraseEnergy[m] ?? rawEnergy) - rawEnergy;
-          const mPeak = (onsetAccent[m] ?? 0) * 0.45 + (melodicNovelty[m] ?? 0) * 0.55;
+          const mPeak = (beatStrength[m] ?? onsetAccent[m] ?? 0) * 0.5 + (vocalMelodyFlux[m] ?? melodicNovelty[m] ?? 0) * 0.5;
           if (
             dropImpactSet.has(m) ||
-            dE >= 0.26 ||
-            (isDownbeatIndex(m) && (dE >= 0.16 || (mPeak >= 0.93 && Math.abs(dE) >= 0.08)))
+            isSectionBoundaryIdx(m) ||
+            dE >= 0.24 ||
+            (isDownbeatIndex(m) && (dE >= 0.16 || (mPeak >= 0.9 && Math.abs(dE) >= 0.08)))
           ) {
-            maxDropJump = Math.max(maxDropJump, 0.36);
+            maxDropJump = Math.max(maxDropJump, 0.36 * Math.max(0.5, arrangementDynamics));
           }
         }
         return maxDropJump;
@@ -4143,8 +4678,13 @@ export function generateAutoClipPlan(
 
       const monotonyPenalty = (stepLen: number): number => {
         if (isRigidBeatFlash || candidates.length <= 1) return 0;
-        if (stepLen === prevStep1 && stepLen === prevStep2) return hasCustomBarMode ? 0.24 : 0.56;
-        if (stepLen === prevStep1) return hasCustomBarMode ? 0.12 : 0.28;
+        if (stepLen === prevStep1 && stepLen === prevStep2 && stepLen === prevStep3) {
+          return 1.65;
+        }
+        if (stepLen === prevStep1 && stepLen === prevStep2) {
+          return hasCustomBarMode ? 0.36 : 0.78;
+        }
+        if (stepLen === prevStep1) return hasCustomBarMode ? 0.14 : 0.28;
         if (candidates.length >= 3 && stepLen === prevStep2) return hasCustomBarMode ? 0.04 : 0.09;
         return 0;
       };
@@ -4154,10 +4694,16 @@ export function generateAutoClipPlan(
       const decay = hasCustomBarMode ? 0.14 : 0.09;
       const prefA = rankA >= 0 ? Math.max(0.2, 1 - rankA * decay) : 0.16;
       const prefB = rankB >= 0 ? Math.max(0.2, 1 - rankB * decay) : 0.16;
-      const barA = isDownbeatIndex(idxA) ? 0.28 : ((idxA - barAnchorIdx) % 2 + 2) % 2 === 0 ? 0.1 : 0;
-      const barB = isDownbeatIndex(idxB) ? 0.28 : ((idxB - barAnchorIdx) % 2 + 2) % 2 === 0 ? 0.1 : 0;
+      const barA = isDownbeatIndex(idxA) ? 0.32 : ((idxA - barAnchorIdx) % 2 + 2) % 2 === 0 ? 0.12 : 0;
+      const barB = isDownbeatIndex(idxB) ? 0.32 : ((idxB - barAnchorIdx) % 2 + 2) % 2 === 0 ? 0.12 : 0;
 
-      const weightMusical = isRigidBeatFlash ? 0.26 : hasCustomBarMode ? 0.44 : 0.52;
+      const weightMusical = isGridOnlySync
+        ? 0.22
+        : isRigidBeatFlash
+          ? 0.26
+          : hasCustomBarMode
+            ? 0.42 + arrangementDynamics * 0.08
+            : 0.44 + arrangementDynamics * 0.18;
       const weightPref = 1 - weightMusical;
       const scoreA =
         musicalA * weightMusical +
@@ -4253,8 +4799,7 @@ export function generateAutoClipPlan(
                 : minClipBound * 0.93
             );
       if (dur < minAllow) continue;
-      const cutImpact =
-        (onsetAccent[nextIdx] ?? hitStrength) * 0.55 + (melodicNovelty[nextIdx] ?? 0.4) * 0.45;
+      const cutImpact = computeCutImpactAtBeat(nextIdx, hitStrength);
       chosenSlot = {
         startSec: cursorSec,
         dur,
@@ -4476,6 +5021,36 @@ export function generateAutoClipPlan(
     return false;
   };
 
+  const unlockSecondaryEdgeRanges = (): boolean => {
+    if (secondaryEdgesUnlocked) return false;
+    secondaryEdgesUnlocked = true;
+    let addedAny = false;
+    for (const v of poolVideos) {
+      const secRanges = secondaryEdgeRangesByKey.get(v.contentKey);
+      if (!secRanges || secRanges.length === 0) continue;
+      v.initStart = 0;
+      v.initEnd = v.vDur;
+      v.usableSpan = v.vDur;
+      const used = usedSlicesByKey.get(v.contentKey) ?? [];
+      const excluded = activeRespectExclusions ? excludedRangesByKey.get(v.contentKey) ?? [] : [];
+      const blocked: Array<[number, number]> = [
+        ...used.map(([us, ue]): [number, number] => [Math.max(0, us - slicePad), ue + slicePad]),
+        ...excluded,
+      ];
+      const expanded = subtractUsedIntervals([0, v.vDur], blocked, minSliceKeep);
+      freeRangesByKey.set(v.contentKey, expanded);
+      if (expanded.some(([rs, re]) => re - rs >= 0.35)) {
+        addedAny = true;
+      }
+      const curCursor = seqCursorByKey.get(v.contentKey) ?? 0;
+      const curStillFits = expanded.some(([rs, re]) => re - Math.max(rs, curCursor) >= 0.4);
+      if (!curStillFits && expanded.length > 0) {
+        seqCursorByKey.set(v.contentKey, expanded[0][0]);
+      }
+    }
+    return addedAny;
+  };
+
   const ensureVideoBuckets = (cKey: string, initStart: number, initEnd: number) => {
     let bucket = sliceBucketsByKey.get(cKey);
     if (!bucket) {
@@ -4593,8 +5168,8 @@ export function generateAutoClipPlan(
       if (slack <= 0.18) {
         srcStart = Number(rs.toFixed(2));
         srcEnd = Number((srcStart + clampedNeed).toFixed(2));
-      } else if (slack < wasteFloor * 2) {
-        // Moderate slack: pop cleanly from head or tail so the remaining range stays one contiguous non-fragmented span
+      } else if (slack < wasteFloor * 3 || re - rs < clampedNeed * 2.4) {
+        // Non-giant span: pop cleanly from head or tail so the remaining range stays one contiguous unfragmented block
         const useTail = rng() < 0.5;
         const rawCand = useTail ? re - clampedNeed - safeTailMargin : rs;
         srcStart = Number(Math.max(rs, Math.min(re - clampedNeed, rawCand)).toFixed(2));
@@ -4933,14 +5508,20 @@ export function generateAutoClipPlan(
       trType = 'cut';
     }
 
+    const isCalmVocalVerse =
+      slot.section === 'verse' &&
+      (vocalPresence[slot.beatStartIdx] ?? 0) >= 0.68 &&
+      slot.cutImpact < 0.56;
     const isSlowDissolve =
       transitionStyle === 'dissolve' ||
       rhythm === 'smooth' ||
       isCalmSection ||
-      ((mode === 'auto_rhythm' || rhythm === 'auto') && slot.energy < 0.36);
+      ((mode === 'auto_rhythm' || rhythm === 'auto') && (slot.energy < 0.36 || isCalmVocalVerse));
     const allowLongDissolve =
       transitionStyle === 'dissolve' ||
       rhythm === 'smooth' ||
+      isCalmSection ||
+      isCalmVocalVerse ||
       editorialProfile === 'dream' ||
       editorialProfile === 'acoustic';
     const maxDissolveSec =
@@ -4954,12 +5535,12 @@ export function generateAutoClipPlan(
         : trType === 'dip_black'
           ? Number(Math.max(0.12, Math.min(0.24, beatSec * 0.45, slot.dur * 0.20)).toFixed(3))
           : isWhipOrMotion
-            ? Number(Math.max(0.08, Math.min(0.13, beatSec * 0.24, slot.dur * 0.16)).toFixed(3))
+            ? Number(Math.max(0.08, Math.min(0.135, beatSec * 0.26, slot.dur * 0.16)).toFixed(3))
             : isSlowDissolve
               ? Number(
                   Math.max(
-                    0.16,
-                    Math.min(maxDissolveSec, beatSec * (editorialProfile === 'dream' ? 1.15 : 0.9), slot.dur * 0.28)
+                    0.35,
+                    Math.min(maxDissolveSec, beatSec * (editorialProfile === 'dream' ? 1.15 : 0.95), slot.dur * 0.32)
                   ).toFixed(3)
                 )
               : Number(
@@ -4969,9 +5550,8 @@ export function generateAutoClipPlan(
                   ).toFixed(3)
                 );
 
-    // Editorial alternating camera choreography: push-in, lateral pan drift, tilt, or pull-out.
-    // Short punch photos (<1.85s or short beat slots) stay strictly static (1.0 -> 1.0, pan=0)
-    // so rhythmic flashes never jump in zoom.
+    // Editorial alternating camera choreography: push-in, lateral pan drift, tilt, or pull-out,
+    // scaled smoothly by `cutImpact`. Short punch photos (<1.85s or short beat slots) stay strictly static (1.0 -> 1.0, pan=0).
     const isShortPunchPhoto = isImage && (isShortSlot || slot.dur < 1.85);
     let scaleStart = 1.0;
     let scaleEnd = 1.0;
@@ -4983,7 +5563,7 @@ export function generateAutoClipPlan(
     if (motionLevel !== 'off' && !isShortPunchPhoto) {
       const camPattern = slotIdx % 4;
       if (motionLevel === 'gentle') {
-        const pushAmt = isCalmSection ? 0.026 : slot.section === 'drop' ? 0.038 : 0.032;
+        const pushAmt = Math.max(0.022, Math.min(0.039, 0.018 + slot.cutImpact * 0.021));
         scaleStart = 1.0;
         if (camPattern === 0) {
           scaleEnd = Number((1 + pushAmt).toFixed(3));
@@ -4998,17 +5578,18 @@ export function generateAutoClipPlan(
           panEndX = -0.011;
         }
       } else {
-        // Dynamic editorial motion: bold push-ins, lateral sweeps, and pull-out reveals on long video shots
+        // Dynamic editorial motion: bold push-ins, lateral sweeps, and pull-out reveals scaled by cutImpact
+        const dynPush = Math.max(0.04, Math.min(0.072, 0.036 + slot.cutImpact * 0.036));
         if (camPattern === 0) {
           scaleStart = 1.0;
-          scaleEnd = Number((slot.section === 'drop' ? 1.068 : 1.052).toFixed(3));
+          scaleEnd = Number((1 + dynPush).toFixed(3));
         } else if (camPattern === 1) {
           scaleStart = 1.042;
           scaleEnd = 1.042;
           panStartX = -0.017;
           panEndX = 0.017;
         } else if (camPattern === 2 && !isImage) {
-          scaleStart = 1.06;
+          scaleStart = Number((1 + dynPush * 0.92).toFixed(3));
           scaleEnd = 1.0;
           panStartY = 0.006;
           panEndY = 0;
@@ -5047,7 +5628,7 @@ export function generateAutoClipPlan(
     slot: MusicalSlot,
     floorOverride?: number
   ): [MusicalSlot, MusicalSlot] | null => {
-    const effFloor = floorOverride !== undefined ? Math.max(0.4, floorOverride) : splitFloor;
+    const effFloor = floorOverride !== undefined ? Math.max(0.3, floorOverride) : splitFloor;
     if (slot.dur < effFloor * 2 || slot.beatEndIdx - slot.beatStartIdx < 2) return null;
     const midTime = Number((slot.startSec + slot.dur * 0.5).toFixed(3));
     let splitTime: number | null = null;
@@ -5062,7 +5643,9 @@ export function generateAutoClipPlan(
       if (d1 >= effFloor && d2 >= effFloor) {
         const barBonus = enforceBarGrid && isDownbeatIndex(b) ? 0.5 : 0;
         const accentBonus =
-          (onsetAccent[b] ?? 0.4) * 0.3 + (melodicNovelty[b] ?? 0.35) * 0.3;
+          (beatStrength[b] ?? onsetAccent[b] ?? 0.4) * 0.35 +
+          Math.max(vocalMelodyFlux[b] ?? 0.35, melodicNovelty[b] ?? 0.35) * 0.3 +
+          (isSectionBoundaryIdx(b) ? 0.35 : 0);
         const asymBonus =
           preferAsymmetric && Math.abs(d1 - d2) >= beatSec * 1.4
             ? 0.24
@@ -5083,9 +5666,7 @@ export function generateAutoClipPlan(
     const leftDur = Number((splitTime - slot.startSec).toFixed(3));
     const rightDur = Number((slot.startSec + slot.dur - splitTime).toFixed(3));
     if (leftDur < effFloor || rightDur < effFloor) return null;
-    const midImpact =
-      (onsetAccent[splitBeatIdx] ?? slot.cutImpact) * 0.55 +
-      (melodicNovelty[splitBeatIdx] ?? 0.4) * 0.45;
+    const midImpact = computeCutImpactAtBeat(splitBeatIdx, slot.cutImpact);
     return [
       {
         startSec: slot.startSec,
@@ -5118,7 +5699,8 @@ export function generateAutoClipPlan(
     let lastContentKey: string | null = null;
     let splitGuard = 0;
     const uniqueKeyCount = new Set(pool.map((e) => e.contentKey)).size;
-
+    const maxSeqSplits = Math.max(1200, workingSlots.length * 4);
+    const fineSeqFloor = Math.max(0.32, Math.min(splitFloor, beatSec * 0.85));
     while (sIdx < workingSlots.length && placements.length < maxSlots * 2) {
       const slot = workingSlots[sIdx];
       let matchedIdx = -1;
@@ -5141,7 +5723,7 @@ export function generateAutoClipPlan(
               ? !usedImageKeys.has(e.contentKey)
               : (freeRangesByKey.get(e.contentKey) ?? []).some(([rs, re]) => re - rs >= splitFloor))
         );
-        if (hasNonAdjUnused && splitGuard < Math.max(400, workingSlots.length)) {
+        if (hasNonAdjUnused && splitGuard < maxSeqSplits) {
           const pair = splitSlotAtBeat(slot);
           if (pair) {
             splitGuard++;
@@ -5162,10 +5744,9 @@ export function generateAutoClipPlan(
       }
 
       if (matchedIdx < 0) {
-        if (strictSingleUse && splitGuard < Math.max(450, workingSlots.length * 2)) {
-          const fineFloor = Math.max(0.42, Math.min(splitFloor, beatSec * 0.92));
-          if (hasAnyUnusedFootage(fineFloor)) {
-            const finePair = splitSlotAtBeat(slot, fineFloor);
+        if ((!fillToTargetEnd || strictSingleUse) && splitGuard < maxSeqSplits) {
+          if (hasAnyUnusedFootage(fineSeqFloor)) {
+            const finePair = splitSlotAtBeat(slot, fineSeqFloor);
             if (finePair) {
               splitGuard++;
               workingSlots.splice(sIdx, 1, finePair[0], finePair[1]);
@@ -5180,6 +5761,9 @@ export function generateAutoClipPlan(
               matchedIdx = idx;
               break;
             }
+          }
+          if (matchedIdx < 0 && unlockSecondaryEdgeRanges()) {
+            continue;
           }
           if (matchedIdx < 0) break;
         } else {
@@ -5383,9 +5967,8 @@ export function generateAutoClipPlan(
     let last2Key: string | null = null;
     let last3Key: string | null = null;
     let splitGuard = 0;
-    const fineSplitFloor = strictSingleUse
-      ? Math.max(0.42, Math.min(splitFloor, beatSec * 0.92))
-      : splitFloor;
+    const maxStrictSplits = Math.max(1200, workingSlots.length * 4);
+    const fineSplitFloor = Math.max(0.32, Math.min(splitFloor, beatSec * 0.85));
 
     const getUnusedRemainingSec = (entry: PoolAsset): number => {
       if (entry.kind === 'image') return usedImageKeys.has(entry.contentKey) ? 0 : 1.5;
@@ -5464,7 +6047,7 @@ export function generateAutoClipPlan(
           !isShortBeatSlot(slot) &&
           slot.beatEndIdx - slot.beatStartIdx >= 3 &&
           slot.section !== 'beatless' &&
-          splitGuard < Math.max(450, workingSlots.length * 2)
+          splitGuard < maxStrictSplits
         ) {
           const punchBeats = beatSec * 2 <= shortBeatMaxSec + 0.02 ? 2 : 1;
           const splitIdx = slot.beatEndIdx - punchBeats;
@@ -5472,11 +6055,9 @@ export function generateAutoClipPlan(
             const splitT = Number(beatTimes[splitIdx].toFixed(3));
             const leftDur = Number((splitT - slot.startSec).toFixed(3));
             const rightDur = Number((slot.startSec + slot.dur - splitT).toFixed(3));
-            if (leftDur >= 0.45 && rightDur >= 0.4 && rightDur <= shortBeatMaxSec + 0.02) {
+            if (leftDur >= 0.4 && rightDur >= 0.35 && rightDur <= shortBeatMaxSec + 0.02) {
               splitGuard++;
-              const midImpact =
-                (onsetAccent[splitIdx] ?? slot.cutImpact) * 0.55 +
-                (melodicNovelty[splitIdx] ?? 0.4) * 0.45;
+              const midImpact = computeCutImpactAtBeat(splitIdx, slot.cutImpact);
               const remainingVideosHaveSlices = poolVideos.some(
                 (v) =>
                   (!avoidAdjacentRepeat || v.contentKey !== lastKey) &&
@@ -5512,7 +6093,7 @@ export function generateAutoClipPlan(
       }
 
       if (eligible.length === 0) {
-        if (hasAnyUnusedFootage(splitFloor) && splitGuard < Math.max(350, workingSlots.length)) {
+        if (hasAnyUnusedFootage(splitFloor) && splitGuard < maxStrictSplits) {
           const pair = splitSlotAtBeat(slot);
           if (pair) {
             splitGuard++;
@@ -5522,11 +6103,14 @@ export function generateAutoClipPlan(
         }
         rawEligible = pool.filter((e) => canAssetFitUnused(e, slot.dur, false, false));
         eligible = filterByMixedPriority(rawEligible, slot, false, { prevKey: lastKey });
+        if (eligible.length === 0 && rawEligible.length > 0) {
+          // If only one unique video/asset remains, allow consecutive distinct slices from it
+          eligible = rawEligible;
+        }
         if (
-          strictSingleUse &&
           eligible.length === 0 &&
           hasAnyUnusedFootage(fineSplitFloor) &&
-          splitGuard < Math.max(450, workingSlots.length * 2)
+          splitGuard < maxStrictSplits
         ) {
           const finePair = splitSlotAtBeat(slot, fineSplitFloor);
           if (finePair) {
@@ -5544,9 +6128,9 @@ export function generateAutoClipPlan(
         eligible.every((e) => e.kind === 'image') &&
         slot.dur > Math.max(shortBeatMaxSec, beatSec * 2.4) &&
         slot.beatEndIdx - slot.beatStartIdx >= 2 &&
-        splitGuard < Math.max(450, workingSlots.length * 2)
+        splitGuard < maxStrictSplits
       ) {
-        const photoFloor = Math.max(0.45, Math.min(beatSec * 1.8, shortBeatMaxSec * 0.85));
+        const photoFloor = Math.max(0.42, Math.min(beatSec * 1.8, shortBeatMaxSec * 0.85));
         const photoPair = splitSlotAtBeat(slot, photoFloor);
         if (photoPair) {
           splitGuard++;
@@ -5555,6 +6139,9 @@ export function generateAutoClipPlan(
         }
       }
       if (eligible.length === 0) {
+        if (unlockSecondaryEdgeRanges()) {
+          continue;
+        }
         break;
       }
       const chosen = pickStrictCandidate(eligible, slot);
@@ -5723,6 +6310,9 @@ export function generateAutoClipPlan(
         if (splitAny) {
           madeProgress = true;
         }
+      }
+      if (!madeProgress && allowUntrimmed && unlockSecondaryEdgeRanges()) {
+        madeProgress = true;
       }
     }
   }
@@ -6193,6 +6783,8 @@ export function planAutoClipsAroundLocked(
         hasAudio: Boolean(options.hasAudio),
         monoData: options.monoData,
         sampleRate: options.sampleRate,
+        syncAnalysisMode: autoCfg.syncAnalysisMode,
+        arrangementDynamics: autoCfg.arrangementDynamics,
         variationSeed: autoCfg.variationSeed,
       }
     );
@@ -6269,6 +6861,8 @@ export function planAutoClipsAroundLocked(
         hasAudio: Boolean(options.hasAudio),
         monoData: options.monoData,
         sampleRate: options.sampleRate,
+        syncAnalysisMode: autoCfg.syncAnalysisMode,
+        arrangementDynamics: autoCfg.arrangementDynamics,
         variationSeed: gapSeed,
       }
     );

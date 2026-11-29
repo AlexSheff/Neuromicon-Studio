@@ -5,6 +5,7 @@ import {
   alignBeatGridToTime,
   analyzeMusicalStructure,
   AUTO_CLIP_PRESETS,
+  buildAudioAnalysisMap,
   clampManualClipMove,
   closeAllManualGapsAndFitBeats,
   closeManualTimelineGap,
@@ -43,6 +44,7 @@ import {
   STUDIO_CINEMA_PRESETS,
   STUDIO_MOOD_PRESETS,
 } from '../presets';
+import { resolvePerceptualTransitionProgress } from '../canvasRenderer';
 import {
   hexToHueDeg,
   hsvToHex,
@@ -3136,6 +3138,173 @@ test('detectTrackBpmAndBeats DP beat tracker follows quiet intro and post-breakd
     `Expected DP tracker to re-lock onto +120ms phase shift after breakdown (<=25ms mean err), got ${postMeanErrMs.toFixed(1)}ms`
   );
 });
+
+test('generateAutoClipPlan with excludeEdgeSec=5 and strictSingleUse unlocks remaining video parts instead of stopping at ~50% timeline', () => {
+  const bin: MediaBinItem[] = [];
+  // 10 medium 15s videos (150s raw total) + 35 photos on a 180s timeline
+  for (let v = 0; v < 10; v++) {
+    bin.push({
+      id: `vid-${v}`,
+      kind: 'video',
+      fileName: `clip-${v}.mp4`,
+      fileSize: 3_000_000 + v * 5000,
+      url: `blob:vid-${v}`,
+      width: 1920,
+      height: 1080,
+      videoDuration: 15,
+      defaultDurationSec: 15,
+    });
+  }
+  for (let p = 0; p < 35; p++) {
+    bin.push({
+      id: `pic-${p}`,
+      kind: 'image',
+      fileName: `pic-${p}.jpg`,
+      fileSize: 200_000 + p * 123,
+      url: `blob:pic-${p}`,
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    });
+  }
+
+  const totalSec = 180;
+  const beats = Array.from({ length: 360 }, (_, i) => Number((i * 0.5).toFixed(3)));
+  const grid = { bpm: 120, beatSec: 0.5, beats, downbeatOffset: 0 };
+
+  const plan = generateAutoClipPlan(bin, grid, [], 0, totalSec, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    shuffleOrder: true,
+    avoidAdjacentRepeat: true,
+    fillToTargetEnd: true,
+    strictSingleUse: true,
+    excludeEdgeSec: 5,
+    hasAudio: true,
+    variationSeed: 4242,
+  });
+
+  const coveredSec = plan.reduce((sum, p) => sum + p.durationSec, 0);
+  assert.ok(
+    coveredSec >= 165,
+    `Expected full-timeline coverage (>=165s of 180s) using remaining video slices, got ${coveredSec.toFixed(1)}s`
+  );
+
+  // Verify zero internal gaps and strict non-overlapping single-use across every photo & video slice
+  const seenPics = new Set<string>();
+  const vidSlices = new Map<string, Array<[number, number]>>();
+  for (let i = 0; i < plan.length; i++) {
+    const p = plan[i];
+    if (i > 0) {
+      const prevEnd = Number((plan[i - 1].startSec + plan[i - 1].durationSec).toFixed(3));
+      assert.ok(Math.abs(p.startSec - prevEnd) <= 0.01, `Timeline gap/overlap at #${i}`);
+    }
+    const item = bin.find((b) => b.id === p.binItemId)!;
+    if (item.kind === 'image') {
+      assert.equal(seenPics.has(item.id), false, `Photo ${item.id} reused twice!`);
+      seenPics.add(item.id);
+    } else {
+      const s0 = p.sourceStartSec;
+      const s1 = s0 + p.durationSec * p.playbackRate;
+      const existing = vidSlices.get(item.id) ?? [];
+      for (const [es, ee] of existing) {
+        const overlap = Math.min(s1, ee) - Math.max(s0, es);
+        assert.ok(overlap <= 0.05, `Video ${item.id} slice overlap: [${s0}..${s1}] vs [${es}..${ee}]`);
+      }
+      existing.push([s0, s1]);
+      vidSlices.set(item.id, existing);
+    }
+  }
+});
+
+test('buildAudioAnalysisMap detects 3-band vocal/melody flux, SSM boundaries, and manual marker priority', () => {
+  const sr = 22050;
+  const dur = 36;
+  const mono = new Float32Array(sr * dur);
+  const beatSec = 0.5;
+
+  // Section 1 (0..12s): Soft mid-band vocal/melody harmonic motif (440Hz + 880Hz) with no kick
+  for (let i = 0; i < Math.floor(12 * sr); i++) {
+    const t = i / sr;
+    const phraseFreq = Math.floor(t / 2) % 2 === 0 ? 440 : 523.25;
+    mono[i] = (Math.sin(t * 2 * Math.PI * phraseFreq) * 0.18 + Math.sin(t * 2 * Math.PI * phraseFreq * 2) * 0.08);
+  }
+  // Section 2 (12..24s): Strong sub-bass kick (60Hz) + vocal chords
+  for (let i = Math.floor(12 * sr); i < Math.floor(24 * sr); i++) {
+    const t = i / sr;
+    mono[i] = Math.sin(t * 2 * Math.PI * 392) * 0.22;
+  }
+  for (let t = 12.0; t < 24.0; t += beatSec) {
+    const s0 = Math.round(t * sr);
+    for (let j = 0; j < 700 && s0 + j < mono.length; j++) {
+      mono[s0 + j] += Math.sin((j / sr) * 2 * Math.PI * 62) * Math.exp(-j / 150) * 0.8;
+    }
+  }
+  // Section 3 (24..36s): Loud full-band drop with high-frequency hi-hat transients + heavy kick
+  for (let i = Math.floor(24 * sr); i < mono.length; i++) {
+    const t = i / sr;
+    mono[i] = Math.sin(t * 2 * Math.PI * 587.3) * 0.35;
+  }
+  for (let t = 24.0; t < dur - 0.1; t += beatSec) {
+    const s0 = Math.round(t * sr);
+    for (let j = 0; j < 800 && s0 + j < mono.length; j++) {
+      const hiHat = j < 220 ? Math.sin((j / sr) * 2 * Math.PI * 5200) * 0.45 : 0;
+      mono[s0 + j] += (Math.sin((j / sr) * 2 * Math.PI * 58) * 0.95 + hiHat) * Math.exp(-j / 160);
+    }
+  }
+
+  const beats = Array.from({ length: 72 }, (_, i) => Number((i * beatSec).toFixed(3)));
+  const grid = { bpm: 120, beatSec, beats, downbeatOffset: 0 };
+  const manualMarkers = [12.02, 24.01];
+  const map = buildAudioAnalysisMap(grid, manualMarkers, 0, dur, mono, sr);
+
+  assert.equal(map.bpm, 120);
+  assert.ok(map.shortRmsEnvelope.length > 500, 'Expected ~30ms short RMS envelope frames');
+  assert.equal(map.beatStrength.length, map.beatTimes.length);
+  assert.equal(map.vocalMelodyFlux.length, map.beatTimes.length);
+  assert.equal(map.vocalPresence.length, map.beatTimes.length);
+  assert.equal(map.structuralNovelty.length, map.beatTimes.length);
+  assert.ok(map.manualBeatTimes.includes(12.02), 'Manual beat markers must take priority in AudioAnalysisMap');
+
+  // Verify vocal/melody pocket has higher vocalPresence than noisy drop, and drop beats have stronger kick strength
+  const introAvgVoc = map.vocalPresence.slice(2, 20).reduce((s, v) => s + v, 0) / 18;
+  assert.ok(introAvgVoc >= 0.45, `Expected notable vocal/melody presence in harmonic section, got ${introAvgVoc.toFixed(2)}`);
+
+  const introBeats = map.beatStrength.slice(4, 20);
+  const dropBeats = map.beatStrength.slice(50, 66);
+  const avgIntroBeat = introBeats.reduce((s, v) => s + v, 0) / introBeats.length;
+  const avgDropBeat = dropBeats.reduce((s, v) => s + v, 0) / dropBeats.length;
+  assert.ok(avgDropBeat > avgIntroBeat, `Expected drop beatStrength (${avgDropBeat.toFixed(2)}) > ambient beatStrength (${avgIntroBeat.toFixed(2)})`);
+
+  // Verify energy_arrangement mode produces dynamic cutImpact + transitions vs grid_only,
+  // and perceptual transition progress crosses >=0.63 at beat center (p=0.5)
+  const arrangedPlan = computeAutoBeatAlignedClips(
+    12,
+    dur,
+    grid,
+    manualMarkers,
+    0,
+    'fit_track',
+    mono,
+    sr,
+    { syncAnalysisMode: 'energy_arrangement', arrangementDynamics: 0.85 }
+  );
+  assert.equal(arrangedPlan.length, 12);
+  assert.ok(
+    arrangedPlan.some((p) => (p.cutImpact ?? 0) >= 0.55) &&
+      arrangedPlan.some((p) => (p.suggestedScaleEnd ?? 1) > 1.01),
+    'Expected energy_arrangement Beat Sync to emit cutImpact and scaled camera micro-dynamics'
+  );
+  const perceptualMid = resolvePerceptualTransitionProgress(0.5, true);
+  assert.ok(
+    perceptualMid >= 0.63 && perceptualMid <= 0.72,
+    `Expected beat-centered perceptual curve at p=0.5 to hit ~64-66% dominance, got ${(perceptualMid * 100).toFixed(1)}%`
+  );
+  assert.equal(resolvePerceptualTransitionProgress(0, true), 0);
+  assert.equal(resolvePerceptualTransitionProgress(1, true), 1);
+  assert.equal(resolvePerceptualTransitionProgress(0.5, false), 0.5);
+});
+
 
 
 

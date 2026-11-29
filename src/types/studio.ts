@@ -29,6 +29,7 @@ export type OverlayBlendMode = 'screen' | 'lighter' | 'soft-light';
 
 export type BeatSyncMode = 'fit_track' | 'beats_1' | 'beats_2' | 'beats_4' | 'beats_8';
 export type BeatGridMode = 'auto' | 'strict_bpm' | 'custom_bpm';
+export type SyncAnalysisMode = 'grid_only' | 'energy_arrangement';
 
 export type TextAnimationId =
   | 'fade_rise'
@@ -333,6 +334,8 @@ export interface StudioConfig {
   beatOffsetSec?: number;
   beatDownbeatShift?: 0 | 1 | 2 | 3;
   beatMetronomeEnabled?: boolean;
+  syncAnalysisMode?: SyncAnalysisMode;
+  arrangementDynamics?: number;
 
   // Color scheme
   colorSchemeId: ColorSchemeId;

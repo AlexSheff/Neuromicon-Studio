@@ -42,14 +42,17 @@ import {
   SlideTransitionType,
   SlideshowMode,
   StudioConfig,
+  SyncAnalysisMode,
   TimelineGeneratorOverlay,
   VisualMediaState,
 } from '../types/studio';
 import {
   computeClipTimelineSegments,
   getTimelineSpanSec,
+  MusicalSectionType,
   packTimelineLanes,
   snapTimeToBeat,
+  TrackStructureAnalysis,
 } from '../utils/audioAnalyzer';
 import { GENERATOR_EFFECTS } from '../utils/presets';
 
@@ -128,6 +131,8 @@ interface TimelineDockProps {
   beatDownbeatOffset?: number;
   beatMetronomeEnabled?: boolean;
   onToggleMetronome?: () => void;
+  songStructure?: TrackStructureAnalysis | null;
+  onUpdateConfig?: (patch: Partial<StudioConfig>) => void;
   onSetTrimStart: (sec: number) => void;
   onSetTrimEnd: (sec: number) => void;
   onChangeSlideshowMode?: (mode: SlideshowMode) => void;
@@ -334,6 +339,8 @@ export function TimelineDock({
   beatDownbeatOffset = 0,
   beatMetronomeEnabled = false,
   onToggleMetronome,
+  songStructure = null,
+  onUpdateConfig,
   onSetTrimStart,
   onSetTrimEnd,
   onChangeSlideshowMode,
@@ -3016,16 +3023,48 @@ export function TimelineDock({
                           className="absolute inset-0 w-full h-full pointer-events-none"
                         />
 
+                        {songStructure &&
+                          songStructure.segments.length > 0 &&
+                          songStructure.segments.map((seg, sIdx) => {
+                            const leftPct = Math.max(0, Math.min(100, (seg.startSec / clipDuration) * 100));
+                            const endPct = Math.max(leftPct, Math.min(100, (seg.endSec / clipDuration) * 100));
+                            const wPct = Math.max(0.25, endPct - leftPct);
+                            const colorCls =
+                              seg.type === 'drop'
+                                ? 'bg-rose-500/75'
+                                : seg.type === 'buildup'
+                                  ? 'bg-amber-400/75'
+                                  : seg.type === 'beatless'
+                                    ? 'bg-indigo-400/70'
+                                    : seg.type === 'intro'
+                                      ? 'bg-sky-400/70'
+                                      : seg.type === 'outro'
+                                        ? 'bg-slate-400/65'
+                                        : 'bg-emerald-500/65';
+                            return (
+                              <div
+                                key={`seg-${sIdx}-${seg.type}`}
+                                className={`absolute top-0 h-[3px] pointer-events-none ${colorCls}`}
+                                style={{ left: `${leftPct}%`, width: `${wPct}%` }}
+                              />
+                            );
+                          })}
+
                         {beatGridPoints.map((b, idx) => {
                           if (b <= 0.02 || b >= clipDuration) return null;
                           const isDownbeat = (((idx - beatDownbeatOffset) % 4) + 4) % 4 === 0;
+                          const strengthVal = songStructure?.beatStrength?.[idx + 1] ?? 0;
+                          const vocalVal = songStructure?.vocalMelodyFlux?.[idx + 1] ?? 0;
+                          const isStrongAccent = strengthVal >= 0.74 || vocalVal >= 0.74;
                           return (
                             <div
                               key={`grid-${idx}-${b}`}
                               className={`absolute pointer-events-none ${
                                 isDownbeat
                                   ? 'top-0 bottom-0 w-px bg-cyan-400/50'
-                                  : 'bottom-0 h-2 w-px bg-gray-400/35'
+                                  : isStrongAccent
+                                    ? 'bottom-0 h-3.5 w-px bg-rose-400/65'
+                                    : 'bottom-0 h-2 w-px bg-gray-400/35'
                               }`}
                               style={{ left: `${(b / clipDuration) * 100}%` }}
                             />
@@ -3243,6 +3282,59 @@ export function TimelineDock({
                 </button>
               ))}
             </div>
+
+            {onUpdateConfig && (
+              <div className="space-y-1.5 pt-1 border-t border-[#262B38]">
+                <span className="text-[10px] text-gray-400 block">
+                  {t.syncAnalysisModeLabel}
+                </span>
+                <div className="grid grid-cols-2 gap-1">
+                  {(
+                    [
+                      { id: 'energy_arrangement', label: t.syncModeEnergyArrangement },
+                      { id: 'grid_only', label: t.syncModeGridOnly },
+                    ] as { id: SyncAnalysisMode; label: string }[]
+                  ).map((sm) => {
+                    const active = (config.syncAnalysisMode ?? 'energy_arrangement') === sm.id;
+                    return (
+                      <button
+                        key={sm.id}
+                        type="button"
+                        onClick={() => onUpdateConfig({ syncAnalysisMode: sm.id })}
+                        className={`px-1.5 py-1 rounded border text-[9.5px] font-medium cursor-pointer truncate ${
+                          active
+                            ? 'border-cyan-400/80 bg-cyan-500/15 text-cyan-200'
+                            : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:border-gray-500'
+                        }`}
+                      >
+                        {sm.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {(config.syncAnalysisMode ?? 'energy_arrangement') === 'energy_arrangement' && (
+                  <label className="block space-y-0.5">
+                    <div className="flex justify-between text-[9.5px] text-gray-400">
+                      <span>{t.arrangementDynamicsLabel}</span>
+                      <span className="font-mono text-gray-200">
+                        {Math.round((config.arrangementDynamics ?? 0.7) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={config.arrangementDynamics ?? 0.7}
+                      onChange={(e) =>
+                        onUpdateConfig({ arrangementDynamics: Number(e.target.value) })
+                      }
+                      className="w-full studio-slider"
+                    />
+                  </label>
+                )}
+              </div>
+            )}
 
             <label className="flex items-center justify-between text-[11px] text-gray-300 pt-1 border-t border-[#262B38] cursor-pointer">
               <span>{t.beatSyncAutoMotion}</span>
