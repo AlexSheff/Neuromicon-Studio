@@ -4024,7 +4024,7 @@ export function generateAutoClipPlan(
   };
 
   const minSliceKeep = 0.32;
-  const slicePad = 0.08;
+  const slicePad = strictSingleUse ? 0.03 : 0.08;
   const secondaryEdgeRangesByKey = new Map<string, Array<[number, number]>>();
   let secondaryEdgesUnlocked = false;
   let activeRespectExclusions = true;
@@ -4189,6 +4189,25 @@ export function generateAutoClipPlan(
     maxClipBound >= beatSec * 3.8;
   const uniqueFileCount = Math.max(1, new Set(binItems.map((b) => getAssetContentKey(b))).size);
   const avgTargetPerFile = totalSpanSec / uniqueFileCount;
+
+  const initialTotalPoolVideoSec = poolVideos.reduce((acc, v) => {
+    const prim = (freeRangesByKey.get(v.contentKey) ?? []).reduce(
+      (s, [a, b]) => s + Math.max(0, b - a),
+      0
+    );
+    const sec = (secondaryEdgeRangesByKey.get(v.contentKey) ?? []).reduce(
+      (s, [a, b]) => s + Math.max(0, b - a),
+      0
+    );
+    return acc + (prim + sec) / v.rate;
+  }, 0);
+  const initialUniqueImgCount = new Set(poolImages.map((img) => img.contentKey)).size;
+  const initialNeededPhotoAvg =
+    strictSingleUse && initialUniqueImgCount > 0
+      ? Math.max(0, totalSpanSec - initialTotalPoolVideoSec * 0.94) / initialUniqueImgCount
+      : 0;
+  const allowFastPhotoPunchesInStage1 =
+    !strictSingleUse || initialNeededPhotoAvg <= Math.max(beatSec * 3.0, 1.35);
 
   // =========================================================================
   // STAGE 1: Audio-First Bar & Phrase Segmentation
@@ -4363,6 +4382,7 @@ export function generateAutoClipPlan(
       richPhotoBin && uniqueImageKeysCount >= Math.max(6, Math.round(uniqueVideoContentKeysCount * 1.4));
 
     const allowShortPhotoPunch =
+      allowFastPhotoPunchesInStage1 &&
       hasMixedPool &&
       shouldShuffle &&
       section !== 'beatless' &&
@@ -5163,7 +5183,9 @@ export function generateAutoClipPlan(
       const slack = Math.max(0, re - rs - clampedNeed);
       const safeTailMargin = slack > transHeadroom + 0.1 ? Math.min(transHeadroom, slack * 0.5) : 0;
       const prior = usedSlicesByKey.get(entry.contentKey) ?? [];
-      const wasteFloor = Math.max(1.0, minSliceKeep + slicePad);
+      const wasteFloor = strictSingleUse
+        ? Math.max(1.4, minClipBound * 0.75)
+        : Math.max(1.0, minSliceKeep + slicePad);
 
       if (slack <= 0.18) {
         srcStart = Number(rs.toFixed(2));
@@ -5831,6 +5853,7 @@ export function generateAutoClipPlan(
       nextKey?: string | null;
       isFallbackPass?: boolean;
       reserveShortForPhotos?: boolean;
+      avgNeededPerPhoto?: number;
     } = {}
   ): PoolAsset[] => {
     if (!hasMixedPool || list.length === 0) return list;
@@ -5840,14 +5863,21 @@ export function generateAutoClipPlan(
         : list;
     const activeList = basePool.length > 0 ? basePool : list;
 
+    const conservePhotosForTimeline =
+      strictSingleUse &&
+      mediaPriority !== 'photo_beats' &&
+      (ctx.avgNeededPerPhoto ?? 0) > shortBeatMaxSec &&
+      slot.dur < Math.min(minClipBound, (ctx.avgNeededPerPhoto ?? 0) * 0.85);
+
     const preferPhotoHere =
-      mediaPriority === 'video_first'
+      !conservePhotosForTimeline &&
+      (mediaPriority === 'video_first'
         ? slot.dur <= Math.max(beatSec * 2.1, shortBeatMaxSec * 0.78) &&
           (slot.section === 'drop' || slot.cutImpact >= 0.58)
         : mediaPriority === 'photo_beats'
           ? isShortBeatSlot(slot) ||
             (slot.dur <= beatSec * 4.1 && (slot.section === 'drop' || slot.cutImpact >= 0.56))
-          : isShortBeatSlot(slot);
+          : isShortBeatSlot(slot));
 
     if (preferPhotoHere) {
       const photos = activeList.filter((e) => e.kind === 'image');
@@ -6013,8 +6043,29 @@ export function generateAutoClipPlan(
       );
     };
 
+    const getAvgNeededPerPhoto = (slotStartSec: number): number => {
+      if (!strictSingleUse) return 0;
+      const remTimelineSec = Math.max(0, targetLimit - slotStartSec);
+      let remImg = 0;
+      for (const img of poolImages) {
+        if (!usedImageKeys.has(img.contentKey)) remImg++;
+      }
+      if (remImg === 0) return 0;
+      let remVid = 0;
+      for (const v of poolVideos) {
+        const prim = freeRangesByKey.get(v.contentKey) ?? [];
+        for (const [a, b] of prim) remVid += Math.max(0, b - a) / v.rate;
+        if (!secondaryEdgesUnlocked) {
+          const sec = secondaryEdgeRangesByKey.get(v.contentKey) ?? [];
+          for (const [a, b] of sec) remVid += Math.max(0, b - a) / v.rate;
+        }
+      }
+      return Math.max(0, remTimelineSec - remVid * 0.94) / remImg;
+    };
+
     while (sIdx < workingSlots.length && placements.length < maxSlots * 2) {
       const slot = workingSlots[sIdx];
+      const curAvgNeededPhoto = getAvgNeededPerPhoto(slot.startSec);
       let rawEligible = pool.filter((e) => canAssetFitUnused(e, slot.dur, true, false));
       if (rawEligible.length === 0) {
         const canSplitThisSlot = slot.dur >= splitFloor * 2 - 0.05 && splitSlotAtBeat(slot) !== null;
@@ -6029,10 +6080,14 @@ export function generateAutoClipPlan(
           }
         }
       }
-      let eligible = filterByMixedPriority(rawEligible, slot, false, { prevKey: lastKey });
+      let eligible = filterByMixedPriority(rawEligible, slot, false, {
+        prevKey: lastKey,
+        avgNeededPerPhoto: curAvgNeededPhoto,
+      });
 
       // Showcase unused photos on crisp 1-2 beat punches rather than slicing already-shown videos a 2nd/3rd time
       if (
+        curAvgNeededPhoto <= Math.max(shortBeatMaxSec, beatSec * 3.0) &&
         hasMixedPool &&
         mediaPriority !== 'video_first' &&
         eligible.length > 0 &&
@@ -6102,7 +6157,10 @@ export function generateAutoClipPlan(
           }
         }
         rawEligible = pool.filter((e) => canAssetFitUnused(e, slot.dur, false, false));
-        eligible = filterByMixedPriority(rawEligible, slot, false, { prevKey: lastKey });
+        eligible = filterByMixedPriority(rawEligible, slot, false, {
+          prevKey: lastKey,
+          avgNeededPerPhoto: curAvgNeededPhoto,
+        });
         if (eligible.length === 0 && rawEligible.length > 0) {
           // If only one unique video/asset remains, allow consecutive distinct slices from it
           eligible = rawEligible;
@@ -6120,22 +6178,51 @@ export function generateAutoClipPlan(
           }
         }
       }
-      // If only unused photos remain once videos are spent and slot is long (>2 beats), split into crisp beat-synced photo cuts
+      // If only unused photos remain once videos are spent and slot exceeds photo target duration, split smoothly on beats
+      // while scaling photo durations cleanly against remaining timeline budget in strictSingleUse mode.
       if (
         hasMixedPool &&
         mediaPriority !== 'video_first' &&
         eligible.length > 0 &&
         eligible.every((e) => e.kind === 'image') &&
-        slot.dur > Math.max(shortBeatMaxSec, beatSec * 2.4) &&
         slot.beatEndIdx - slot.beatStartIdx >= 2 &&
         splitGuard < maxStrictSplits
       ) {
-        const photoFloor = Math.max(0.42, Math.min(beatSec * 1.8, shortBeatMaxSec * 0.85));
-        const photoPair = splitSlotAtBeat(slot, photoFloor);
-        if (photoPair) {
-          splitGuard++;
-          workingSlots.splice(sIdx, 1, photoPair[0], photoPair[1]);
-          continue;
+        const isCalmPhotoSlot =
+          slot.section === 'intro' ||
+          slot.section === 'beatless' ||
+          slot.section === 'outro' ||
+          (slot.section === 'verse' && slot.energy < 0.62);
+        const basePhotoCap =
+          rhythm === 'beats_1' || rhythm === 'beats_2'
+            ? Math.max(shortBeatMaxSec, beatSec * 2.4)
+            : isCalmPhotoSlot && strictSingleUse
+              ? Math.max(minClipBound, shortBeatMaxSec, beatSec * 4.2)
+              : Math.max(shortBeatMaxSec, beatSec * 2.4);
+        const photoSplitThreshold =
+          curAvgNeededPhoto > 0.25
+            ? Math.min(maxClipBound, Math.max(basePhotoCap, curAvgNeededPhoto * 1.65))
+            : basePhotoCap;
+
+        if (slot.dur > photoSplitThreshold) {
+          const photoFloor =
+            curAvgNeededPhoto > 0.25
+              ? Math.max(
+                  0.42,
+                  Math.min(maxClipBound * 0.72, Math.max(beatSec * 1.8, curAvgNeededPhoto * 0.92))
+                )
+              : Math.max(
+                  0.42,
+                  rhythm === 'beats_1' || rhythm === 'beats_2' || slot.section === 'drop' || !strictSingleUse
+                    ? Math.min(beatSec * 1.8, shortBeatMaxSec * 0.85)
+                    : Math.min(minClipBound * 0.9, beatSec * 3.8)
+                );
+          const photoPair = splitSlotAtBeat(slot, photoFloor);
+          if (photoPair) {
+            splitGuard++;
+            workingSlots.splice(sIdx, 1, photoPair[0], photoPair[1]);
+            continue;
+          }
         }
       }
       if (eligible.length === 0) {

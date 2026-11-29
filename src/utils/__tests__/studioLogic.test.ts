@@ -3305,6 +3305,98 @@ test('buildAudioAnalysisMap detects 3-band vocal/melody flux, SSM boundaries, an
   assert.equal(resolvePerceptualTransitionProgress(0.5, false), 0.5);
 });
 
+test('photo-majority 50+ mixed media bin at 144 BPM covers full 190s track under strictSingleUse without crushing photos to 0.83s', () => {
+  const bpm = 144;
+  const beatSec = 60 / bpm;
+  const dur = 190;
+  const beats: number[] = [];
+  for (let t = 0; t <= dur + 2; t += beatSec) beats.push(Number(t.toFixed(3)));
+  const grid = { bpm, exactBpm: bpm, beatSec, beats, beatOffsetSec: 0, downbeatOffset: 0 };
+
+  const bin: MediaBinItem[] = [];
+  for (let i = 0; i < 45; i++) {
+    bin.push({
+      id: `pic-${i}`,
+      kind: 'image',
+      fileName: `IMG_${i}.jpg`,
+      fileSize: 150_000 + i * 77,
+      url: `blob:pic-${i}`,
+      width: 1080,
+      height: 1920,
+      defaultDurationSec: 4,
+    });
+  }
+  const vidDurs = [8, 10, 6, 12, 9, 14, 7, 11];
+  for (let i = 0; i < vidDurs.length; i++) {
+    bin.push({
+      id: `vid-${i}`,
+      kind: 'video',
+      fileName: `VID_20251228_${i}.mp4`,
+      fileSize: 4_000_000 + i * 913,
+      url: `blob:vid-${i}`,
+      width: 1080,
+      height: 1920,
+      videoDuration: vidDurs[i],
+      defaultDurationSec: vidDurs[i],
+    });
+  }
+
+  const sr = 22050;
+  const mono = new Float32Array(Math.floor(dur * sr));
+  for (let i = 0; i < mono.length; i++) {
+    const t = i / sr;
+    const bp = (t % beatSec) / beatSec;
+    const env = (t > 22 && t < 55) || (t > 95 && t < 145) ? 0.9 : 0.45;
+    mono[i] = Math.sin(2 * Math.PI * 60 * t) * env * Math.exp(-bp * 6);
+  }
+
+  const plan = generateAutoClipPlan(bin, grid, [], 0, dur, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    editorialProfile: 'story_arc',
+    transitionStyle: 'musical',
+    motionLevel: 'gentle',
+    minClipSec: 2.0,
+    maxClipSec: 12.0,
+    avoidAdjacentRepeat: true,
+    shuffleOrder: true,
+    excludeEdgeSec: 5,
+    fillToTargetEnd: true,
+    strictSingleUse: true,
+    hasAudio: true,
+    monoData: mono,
+    sampleRate: sr,
+    syncAnalysisMode: 'energy_arrangement',
+    arrangementDynamics: 0.7,
+    variationSeed: 42,
+  });
+
+  const endSec = plan.length > 0 ? plan[plan.length - 1].startSec + plan[plan.length - 1].durationSec : 0;
+  assert.ok(endSec >= 180, `Expected full-track coverage (>=180s of 190s), got ${endSec.toFixed(1)}s`);
+
+  const seenPhotos = new Set<string>();
+  const vidSlices = new Map<string, Array<[number, number]>>();
+  let imgDurSum = 0;
+  for (const p of plan) {
+    if (p.binItemId.startsWith('pic-')) {
+      assert.equal(seenPhotos.has(p.binItemId), false, `Photo ${p.binItemId} repeated!`);
+      seenPhotos.add(p.binItemId);
+      imgDurSum += p.durationSec;
+    } else {
+      const s0 = p.sourceStartSec;
+      const s1 = s0 + p.durationSec * p.playbackRate;
+      const existing = vidSlices.get(p.binItemId) ?? [];
+      for (const [es, ee] of existing) {
+        assert.ok(Math.min(s1, ee) - Math.max(s0, es) <= 0.05, `Overlapping video slice on ${p.binItemId}`);
+      }
+      existing.push([s0, s1]);
+      vidSlices.set(p.binItemId, existing);
+    }
+  }
+  const avgPhotoDur = imgDurSum / Math.max(1, seenPhotos.size);
+  assert.ok(avgPhotoDur >= 1.6, `Expected photo pacing >=1.6s avg (got ${avgPhotoDur.toFixed(2)}s)`);
+});
+
 
 
 
