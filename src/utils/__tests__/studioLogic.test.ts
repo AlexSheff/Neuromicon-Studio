@@ -23,6 +23,7 @@ import {
   generateAutoClipPlan,
   generateRandomBeatAutoClips,
   getDefaultBoundsForAutoClipRhythm,
+  getMediaContentSignature,
   getTimelineSpanSec,
   insertManualClipAtAnchor,
   moveManualClipGroup,
@@ -3396,6 +3397,253 @@ test('photo-majority 50+ mixed media bin at 144 BPM covers full 190s track under
   const avgPhotoDur = imgDurSum / Math.max(1, seenPhotos.size);
   assert.ok(avgPhotoDur >= 1.6, `Expected photo pacing >=1.6s avg (got ${avgPhotoDur.toFixed(2)}s)`);
 });
+
+test('double-time 220 BPM mixed-media montage avoids sub-second video blinks, photo strobe walls, and smeared quick crossfades', () => {
+  const bpm = 220;
+  const beatSec = 60 / bpm;
+  const dur = 187.68;
+  const beats: number[] = [];
+  for (let i = 0; i * beatSec <= dur + 1; i++) beats.push(Number((i * beatSec).toFixed(3)));
+  const grid = { bpm, exactBpm: bpm, beatSec, anchorSec: 0, downbeatOffset: 0, beats };
+
+  const bin: MediaBinItem[] = [];
+  const vidDurs = [42, 18, 25, 9, 14, 7.5, 30, 12, 8.2, 16, 11, 6.8, 20];
+  for (let i = 0; i < vidDurs.length; i++) {
+    bin.push({
+      id: `vid-${i}`,
+      kind: 'video',
+      fileName: `VID_DT_${i}.mp4`,
+      fileSize: 5_000_000 + i * 1021,
+      url: `blob:vid-dt-${i}`,
+      width: 1920,
+      height: 1080,
+      videoDuration: vidDurs[i],
+      defaultDurationSec: vidDurs[i],
+    });
+  }
+  for (let i = 0; i < 64; i++) {
+    bin.push({
+      id: `pic-${i}`,
+      kind: 'image',
+      fileName: `IMG_DT_${i}.jpg`,
+      fileSize: 220_000 + i * 313,
+      url: `blob:pic-dt-${i}`,
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    });
+  }
+
+  const sr = 22050;
+  const mono = new Float32Array(Math.floor(dur * sr));
+  for (let i = 0; i < mono.length; i++) {
+    const t = i / sr;
+    const isCalm = t < 16 || t > 168 || (t > 84 && t < 96);
+    const env = isCalm ? 0.14 : 0.88;
+    const bp = (t % (beatSec * 2)) / (beatSec * 2);
+    mono[i] = Math.sin(2 * Math.PI * (isCalm ? 180 : 65) * t) * env * Math.exp(-bp * 5);
+  }
+
+  const kinds = new Map(bin.map((b) => [b.id, b.kind]));
+  for (const syncAnalysisMode of ['grid_only', 'energy_arrangement'] as const) {
+    const plan = generateAutoClipPlan(bin, grid, [], 0, dur, {
+      mode: 'auto_rhythm',
+      rhythm: 'auto',
+      editorialProfile: 'story_arc',
+      transitionStyle: 'musical',
+      motionLevel: 'gentle',
+      minClipSec: 2.0,
+      maxClipSec: 12.0,
+      avoidAdjacentRepeat: true,
+      shuffleOrder: true,
+      excludeEdgeSec: 2,
+      fillToTargetEnd: true,
+      strictSingleUse: true,
+      hasAudio: true,
+      monoData: mono,
+      sampleRate: sr,
+      syncAnalysisMode,
+      arrangementDynamics: 0.65,
+      variationSeed: 1337,
+    });
+
+    assert.ok(plan.length >= 60, `Expected full montage length for ${syncAnalysisMode}, got ${plan.length}`);
+    const endSec = plan[plan.length - 1].startSec + plan[plan.length - 1].durationSec;
+    assert.ok(endSec >= 182, `Expected full coverage (>=182s) for ${syncAnalysisMode}, got ${endSec.toFixed(1)}s`);
+
+    const sub1s = plan.filter((p) => p.durationSec < 1.0);
+    assert.equal(sub1s.length, 0, `Expected 0 sub-1.0s clips in 220 BPM auto montage (${syncAnalysisMode}), got ${sub1s.length}`);
+
+    let maxConsecImg = 0;
+    let curConsecImg = 0;
+    for (let i = 0; i < plan.length; i++) {
+      const p = plan[i];
+      if (kinds.get(p.binItemId) === 'image') {
+        curConsecImg++;
+        if (curConsecImg > maxConsecImg) maxConsecImg = curConsecImg;
+      } else {
+        curConsecImg = 0;
+      }
+      const inActiveEnergyZone =
+        (p.startSec >= 22 && p.startSec + p.durationSec <= 83) ||
+        (p.startSec >= 98 && p.startSec + p.durationSec <= 162);
+      if (inActiveEnergyZone) {
+        assert.ok(
+          p.durationSec <= 7.5,
+          `Expected active 220 BPM clip <=7.5s at ${p.startSec}s, got ${p.durationSec}s`
+        );
+        const nxt = plan[i + 1];
+        if (
+          nxt &&
+          (p.durationSec < 1.35 || nxt.durationSec < 1.35) &&
+          nxt.startSec <= 162 &&
+          (nxt.startSec < 83 || nxt.startSec >= 98)
+        ) {
+          assert.equal(
+            p.transitionOut,
+            'cut',
+            `Expected crisp cut on quick active boundary at ${p.startSec}s (${p.durationSec}s -> ${nxt.durationSec}s), got ${p.transitionOut}`
+          );
+        }
+      }
+    }
+    assert.ok(maxConsecImg <= 6, `Expected no photo strobe walls (maxConsecImg <= 6), got ${maxConsecImg}`);
+  }
+});
+
+test('pickAutoReplacementForTimelineClip rotates across full mixed media bin without ping-pong loops', () => {
+  const mkV = (id: string, dur: number): MediaBinItem => ({
+    id,
+    kind: 'video',
+    fileName: `${id}.mp4`,
+    fileSize: 2_000_000 + dur * 100,
+    url: `blob:${id}`,
+    width: 1920,
+    height: 1080,
+    videoDuration: dur,
+    defaultDurationSec: dur,
+  });
+  const mkP = (id: string): MediaBinItem => ({
+    id,
+    kind: 'image',
+    fileName: `${id}.jpg`,
+    fileSize: 300_000 + id.length * 50,
+    url: `blob:${id}`,
+    width: 1920,
+    height: 1080,
+    defaultDurationSec: 4,
+  });
+
+  const bin: MediaBinItem[] = [
+    mkV('v1', 24),
+    mkV('v2', 20),
+    mkV('v3', 18),
+    mkV('v4', 22),
+    mkP('p1'),
+    mkP('p2'),
+    mkP('p3'),
+    mkP('p4'),
+    mkP('p5'),
+    mkP('p6'),
+  ];
+
+  let timeline: VisualMediaState[] = [
+    {
+      ...makeClip('clip-prev', 2.5),
+      kind: 'video',
+      fileName: 'v1.mp4',
+      fileSize: 2_002_400,
+      url: 'blob:v1',
+      videoDuration: 24,
+      startSec: 0,
+      sourceStartSec: 2,
+      transitionOut: 'cut',
+      transitionDurationSec: 0,
+    },
+    {
+      ...makeClip('clip-mid', 2.5),
+      kind: 'video',
+      fileName: 'v2.mp4',
+      fileSize: 2_002_000,
+      url: 'blob:v2',
+      videoDuration: 20,
+      startSec: 2.5,
+      sourceStartSec: 3,
+      transitionOut: 'cut',
+      transitionDurationSec: 0,
+    },
+    {
+      ...makeClip('clip-next', 1.5),
+      kind: 'image',
+      fileName: 'p1.jpg',
+      fileSize: 300_100,
+      url: 'blob:p1',
+      startSec: 5.0,
+      sourceStartSec: 0,
+      transitionOut: 'cut',
+      transitionDurationSec: 0,
+    },
+  ];
+
+  const rng = createSeededRng(2026);
+  const rejectedSigs: string[] = [];
+  const slicesBySig = new Map<string, Array<[number, number]>>();
+  const visitedIds: string[] = [];
+
+  for (let step = 0; step < 12; step++) {
+    const target = timeline[1];
+    const targetSig = getMediaContentSignature(target);
+    if (!rejectedSigs.includes(targetSig)) rejectedSigs.push(targetSig);
+    if (target.kind === 'video') {
+      const list = slicesBySig.get(targetSig) ?? [];
+      list.push([target.sourceStartSec, target.sourceStartSec + target.durationSec * target.playbackRate]);
+      slicesBySig.set(targetSig, list);
+    }
+
+    const res = pickAutoReplacementForTimelineClip(target, timeline, bin, 2, rng, {
+      recentRejectedSignatures: rejectedSigs,
+      recentVideoSlicesBySignature: slicesBySig,
+    });
+    assert.ok(res !== null, `Step ${step} should always find a replacement`);
+    assert.notEqual(res.binItem.fileName, target.fileName, 'Must replace current clip with a different item');
+    assert.notEqual(res.binItem.id, 'v1', 'Must avoid prev neighbor v1');
+    assert.notEqual(res.binItem.id, 'p1', 'Must avoid next neighbor p1');
+    visitedIds.push(res.binItem.id);
+
+    timeline = timeline.map((c, idx) =>
+      idx === 1
+        ? {
+            ...c,
+            kind: res.binItem.kind,
+            fileName: res.binItem.fileName,
+            fileSize: res.binItem.fileSize,
+            url: res.binItem.url,
+            videoDuration: res.binItem.videoDuration,
+            sourceStartSec: res.sourceStartSec,
+            playbackRate: res.playbackRate,
+          }
+        : c
+    );
+  }
+
+  // There are 8 eligible non-adjacent items (v2..v4 + p2..p6, starting from v2 => 7 others + v2 on wrap).
+  // The first 7 clicks must visit all 7 other unique items without repeating or A<->B ping-ponging.
+  const firstSeven = visitedIds.slice(0, 7);
+  const uniqueFirstSeven = new Set(firstSeven);
+  assert.equal(
+    uniqueFirstSeven.size,
+    7,
+    `Expected first 7 auto-replaces to visit all 7 remaining non-adjacent items before cycling, got: ${firstSeven.join(', ')}`
+  );
+  for (let i = 2; i < visitedIds.length; i++) {
+    assert.notEqual(
+      visitedIds[i],
+      visitedIds[i - 2],
+      `Detected A->B->A ping-pong at step ${i}: ${visitedIds.join(', ')}`
+    );
+  }
+});
+
 
 
 

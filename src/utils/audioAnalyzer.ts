@@ -4133,6 +4133,13 @@ export function generateAutoClipPlan(
     }
   }
 
+  // Normalize double-time tempos (>= ~156 BPM / beatSec < 0.385s): treat 2 raw pulses as 1 musical beat
+  // and 8 raw beats as 1 musical 4/4 bar unless user explicitly selects ultra-fast 1-beat / 2-beat flash modes.
+  const beatSubdiv = beatSec < 0.385 ? 2 : 1;
+  const musicalBeatSec = beatSec * beatSubdiv;
+  const barBeats = 4 * beatSubdiv;
+  const halfBarBeats = 2 * beatSubdiv;
+
   const poolVideos = pool.filter((e): e is PoolVideo => e.kind === 'video');
   const poolImages = pool.filter((e): e is PoolImage => e.kind === 'image');
   const uniqueVideoContentKeysCount = new Set(poolVideos.map((v) => v.contentKey)).size;
@@ -4141,7 +4148,7 @@ export function generateAutoClipPlan(
   );
   const hasUsableImages = poolImages.some((img) => !excludedImgKeys.has(img.contentKey));
   const hasMixedPool = hasUsableVideos && hasUsableImages;
-  const shortBeatMaxSec = Math.max(1.4, Math.min(2.6, beatSec * 3.1));
+  const shortBeatMaxSec = Math.max(1.4, Math.min(2.6, musicalBeatSec * 3.1));
 
   const estimateNoAudioBinSpan = (): number => {
     let total = 0;
@@ -4186,7 +4193,7 @@ export function generateAutoClipPlan(
   const hardMaxDur = Math.max(maxClipBound + beatSec * 0.5, maxClipBound * 1.12);
   const enforceBarGrid =
     (rhythm === 'auto' || rhythm === 'smooth' || rhythm === 'beats_4') &&
-    maxClipBound >= beatSec * 3.8;
+    maxClipBound >= musicalBeatSec * 3.8;
   const uniqueFileCount = Math.max(1, new Set(binItems.map((b) => getAssetContentKey(b))).size);
   const avgTargetPerFile = totalSpanSec / uniqueFileCount;
 
@@ -4207,7 +4214,7 @@ export function generateAutoClipPlan(
       ? Math.max(0, totalSpanSec - initialTotalPoolVideoSec * 0.94) / initialUniqueImgCount
       : 0;
   const allowFastPhotoPunchesInStage1 =
-    !strictSingleUse || initialNeededPhotoAvg <= Math.max(beatSec * 3.0, 1.35);
+    !strictSingleUse || initialNeededPhotoAvg <= Math.max(musicalBeatSec * 3.0, 1.35);
 
   // =========================================================================
   // STAGE 1: Audio-First Bar & Phrase Segmentation
@@ -4264,7 +4271,7 @@ export function generateAutoClipPlan(
     baseBeats = [startOffsetSec, ...detectedFiltered];
     const gridDownbeat = beatGrid.downbeatOffset ?? 0;
     if (filteredIdx >= 0) {
-      const offsetInFiltered = ((gridDownbeat - filteredIdx) % 4 + 4) % 4;
+      const offsetInFiltered = ((gridDownbeat - filteredIdx) % barBeats + barBeats) % barBeats;
       barAnchorIdx = (detectedFiltered[0] > startOffsetSec + 0.05 ? 1 : 0) + offsetInFiltered;
     }
   } else {
@@ -4311,10 +4318,13 @@ export function generateAutoClipPlan(
   const beatlessCueSet = new Set(beatlessMelodicCues);
 
   const isDownbeatIndex = (idx: number): boolean =>
-    ((idx - barAnchorIdx) % 4 + 4) % 4 === 0;
+    ((idx - barAnchorIdx) % barBeats + barBeats) % barBeats === 0;
   const isSectionBoundaryIdx = (idx: number): boolean =>
     idx > 0 && beatSections[idx] !== beatSections[idx - 1];
   const computeCutImpactAtBeat = (idx: number, fallback = 0.5): number => {
+    if (isGridOnlySync) {
+      return isDownbeatIndex(idx) ? 0.56 : 0.42;
+    }
     const bs = beatStrength[idx] ?? onsetAccent[idx] ?? fallback;
     const vm = Math.max(vocalMelodyFlux[idx] ?? fallback * 0.8, melodicNovelty[idx] ?? fallback * 0.8);
     const sn = structuralNovelty[idx] ?? 0;
@@ -4330,6 +4340,8 @@ export function generateAutoClipPlan(
 
   const recentSteps: number[] = [];
   let stage1SlotOrd = 0;
+  let consecutiveShortPunches = 0;
+  let shortPhotoPunchSlotsCreated = 0;
   const hasRealAudioSignals = Boolean(
     options.monoData && options.monoData.length > 0 && options.sampleRate && options.sampleRate > 0
   );
@@ -4381,6 +4393,18 @@ export function generateAutoClipPlan(
     const photoMajorityBin =
       richPhotoBin && uniqueImageKeysCount >= Math.max(6, Math.round(uniqueVideoContentKeysCount * 1.4));
 
+    const maxConsecutivePunchesHere =
+      section === 'drop' && rawEnergy >= 0.65 && beatTimes[bIdx] > startOffsetSec + 2 ? 2 : 1;
+    const withinPhotoPunchBudget =
+      !strictSingleUse ||
+      shortPhotoPunchSlotsCreated < uniqueImageKeysCount;
+    const cadenceAllowsPunch =
+      uniqueImageKeysCount <= 6
+        ? prevStep1 >= halfBarBeats * 2 || (stage1SlotOrd % 2 === 1 && prevStep2 >= halfBarBeats * 2)
+        : section === 'drop' && rawEnergy >= 0.65
+          ? stage1SlotOrd % 2 === 1 || prevStep1 >= barBeats
+          : stage1SlotOrd % 3 === 1 && prevStep1 >= barBeats;
+
     const allowShortPhotoPunch =
       allowFastPhotoPunchesInStage1 &&
       hasMixedPool &&
@@ -4388,32 +4412,38 @@ export function generateAutoClipPlan(
       section !== 'beatless' &&
       mediaPriority !== 'video_first' &&
       (rhythm === 'auto' || rhythm === 'beats_4') &&
-      maxClipBound >= beatSec * 1.8 &&
+      maxClipBound >= musicalBeatSec * 1.8 &&
       recentSteps.length > 0 &&
-      (prevStep1 >= 4 || (photoMajorityBin && stage1SlotOrd % 2 === 1 && prevStep2 >= 4)) &&
-      (section === 'intro'
-        ? (uniqueVideoContentKeysCount <= 2 && stage1SlotOrd >= 1) ||
-          (stage1SlotOrd >= 2 && (photoMajorityBin || (takeOpeningRoll > 0.4 && curOnset >= 0.45)))
-        : isShortSpan
-          ? hasRealAudioSignals
-            ? energy >= 0.5 || hitStrength >= 0.58 || (prevStep2 >= 4 && curOnset >= 0.5)
-            : prevStep2 >= 4 || stage1SlotOrd % 2 === 1
-          : rhythm === 'auto'
-            ? (prevStep2 >= 4 ||
-                energy >= 0.65 ||
-                section === 'drop' ||
-                uniqueVideoContentKeysCount <= 2 ||
-                richPhotoBin) &&
-              (hasRealAudioSignals
-                ? energy >= 0.48 ||
-                  hitStrength >= (richPhotoBin ? 0.44 : 0.56) ||
-                  stage1SlotOrd % (richPhotoBin ? 2 : 4) === (richPhotoBin ? 1 : 3)
-                : stage1SlotOrd % 2 === 1)
-            : (prevStep2 >= 4 || richPhotoBin) &&
-              (hasRealAudioSignals
-                ? stage1SlotOrd % (richPhotoBin ? 2 : 3) === (richPhotoBin ? 1 : 2) ||
-                  hitStrength >= (richPhotoBin ? 0.45 : 0.56)
-                : stage1SlotOrd % (richPhotoBin ? 2 : 3) === (richPhotoBin ? 1 : 2)));
+      consecutiveShortPunches < maxConsecutivePunchesHere &&
+      withinPhotoPunchBudget &&
+      cadenceAllowsPunch &&
+      (isGridOnlySync
+        ? stage1SlotOrd >= 2 && (stage1SlotOrd % (uniqueImageKeysCount <= 6 ? 2 : 3) === 1)
+        : section === 'intro'
+          ? (uniqueVideoContentKeysCount <= 2 && stage1SlotOrd >= 1) ||
+            (stage1SlotOrd >= 2 && (photoMajorityBin || (takeOpeningRoll > 0.4 && curOnset >= 0.48)))
+          : isShortSpan
+            ? hasRealAudioSignals
+              ? energy >= 0.52 || hitStrength >= 0.58 || (prevStep2 >= halfBarBeats * 2 && curOnset >= 0.5)
+              : prevStep2 >= halfBarBeats * 2 || stage1SlotOrd % 2 === 1
+            : rhythm === 'auto'
+              ? (prevStep2 >= halfBarBeats * 2 ||
+                  energy >= 0.65 ||
+                  section === 'drop' ||
+                  uniqueVideoContentKeysCount <= 2 ||
+                  richPhotoBin) &&
+                (hasRealAudioSignals
+                  ? energy >= 0.48 ||
+                    hitStrength >= (richPhotoBin ? 0.5 : 0.58) ||
+                    (stage1SlotOrd % 3 === 1 && curOnset >= 0.42)
+                  : stage1SlotOrd % 3 === 1)
+              : (prevStep2 >= halfBarBeats * 2 || richPhotoBin) &&
+                (hasRealAudioSignals
+                  ? stage1SlotOrd % 3 === 1 || hitStrength >= 0.56
+                  : stage1SlotOrd % 3 === 1));
+
+    const scaleSteps = (raw: number[]): number[] =>
+      beatSubdiv === 1 ? raw : raw.map((s) => s * beatSubdiv);
 
     let preferredOrder: number[];
     const effectiveRhythm =
@@ -4431,80 +4461,90 @@ export function generateAutoClipPlan(
       }
     } else if (effectiveRhythm === 'beats_4') {
       if (allowShortPhotoPunch) {
-        preferredOrder = [2, 4, 6, 8];
+        preferredOrder = scaleSteps([2, 4, 6, 8]);
       } else if (
         mode !== 'sequential' &&
         (section === 'beatless' || section === 'intro' || section === 'outro')
       ) {
-        preferredOrder = isShortSpan ? [8, 6, 4] : [12, 8, 16, 6];
+        preferredOrder = scaleSteps(isShortSpan ? [8, 6, 4] : [12, 8, 16, 6]);
       } else if (isShortSpan) {
-        preferredOrder = [4, 6, 8, 2];
+        preferredOrder = scaleSteps([4, 6, 8, 2]);
       } else if (editorialProfile === 'groove') {
-        preferredOrder =
+        preferredOrder = scaleSteps(
           section === 'drop' || rawEnergy >= 0.68
             ? [4, 6, 2, 8]
             : takeSyncopationPref > 0.5
               ? [4, 6, 8, 2]
-              : [6, 4, 8, 12];
+              : [6, 4, 8, 12]
+        );
       } else {
-        preferredOrder = avgTargetPerFile >= 8 ? [12, 8, 6, 16, 4] : [8, 4, 12, 6, 16];
+        preferredOrder = scaleSteps(
+          avgTargetPerFile >= 8 ? [12, 8, 6, 4] : [8, 4, 12, 6]
+        );
       }
     } else if (rhythm === 'smooth' || editorialProfile === 'acoustic' || editorialProfile === 'dream') {
       if (isShortSpan) {
-        preferredOrder =
+        preferredOrder = scaleSteps(
           editorialProfile === 'dream'
             ? [12, 8, 16]
             : energy > 0.72
               ? [4, 6, 8]
-              : [8, 12, 6, 4];
+              : [8, 12, 6, 4]
+        );
       } else if (editorialProfile === 'dream') {
-        preferredOrder =
+        preferredOrder = scaleSteps(
           section === 'beatless' || section === 'intro' || section === 'outro'
             ? [24, 20, 16]
-            : [20, 24, 16, 12];
+            : [20, 24, 16, 12]
+        );
       } else if (editorialProfile === 'acoustic') {
-        preferredOrder =
+        preferredOrder = scaleSteps(
           section === 'beatless' || section === 'intro' || section === 'outro'
             ? [16, 12, 8]
             : curMelody >= 0.58 || energy > 0.64
               ? [8, 12, 6, 16]
-              : [12, 8, 16, 6];
+              : [12, 8, 16, 6]
+        );
       } else if (section === 'beatless' || section === 'intro' || section === 'outro') {
-        preferredOrder = [16, 20, 12, 24];
+        preferredOrder = scaleSteps([16, 20, 12, 24]);
       } else {
-        preferredOrder = energy > 0.72 ? [12, 8, 16, 20] : [16, 24, 12, 20, 8];
+        preferredOrder = scaleSteps(energy > 0.72 ? [12, 8, 16, 20] : [16, 24, 12, 20, 8]);
       }
     } else if (editorialProfile === 'viral_hook' && beatTimes[bIdx] - startOffsetSec < 2.6) {
       // Viral hook: snappy opening hook regardless of quiet intro before locking into music flow
-      preferredOrder = beatSec < 0.46 ? [2, 3, 4] : [2, 1, 4];
+      preferredOrder = scaleSteps(musicalBeatSec < 0.46 ? [2, 3, 4] : [2, 1, 4]);
     } else if (section === 'beatless' && !isShortSpan) {
       // No-beat / breakdown / ambient pocket: hold calm wide shots until chord shift / drop entry
       const slowCalm =
         editorialProfile === 'crescendo' ||
         editorialProfile === 'cinema_flow' ||
         editorialProfile === 'trailer';
-      preferredOrder = slowCalm ? [16, 12, 8, 20] : [8, 12, 6, 4];
+      preferredOrder = scaleSteps(slowCalm ? [16, 12, 8, 20] : [8, 12, 6, 4]);
     } else if (isBuildupBeforeDrop && section === 'buildup') {
       // Crescendo / buildup: progressive staircase acceleration heading into drop
-      if (nextDropDelta > 0 && nextDropDelta <= 2) {
-        preferredOrder = [nextDropDelta, 2, 1];
-      } else if (nextDropDelta > 2 && nextDropDelta <= 4) {
-        preferredOrder = editorialProfile === 'trailer' ? [2, 1, nextDropDelta] : [2, nextDropDelta, 4];
-      } else {
+      if (nextDropDelta > 0 && nextDropDelta <= halfBarBeats) {
+        preferredOrder = [nextDropDelta, halfBarBeats, beatSubdiv];
+      } else if (nextDropDelta > halfBarBeats && nextDropDelta <= barBeats) {
         preferredOrder =
+          editorialProfile === 'trailer'
+            ? [halfBarBeats, beatSubdiv, nextDropDelta]
+            : [halfBarBeats, nextDropDelta, barBeats];
+      } else {
+        preferredOrder = scaleSteps(
           editorialProfile === 'trailer'
             ? [4, 2, 1, 6]
             : isShortSpan
               ? [4, 2, 6]
-              : [4, 2, 6, 8];
+              : [4, 2, 6, 8]
+        );
       }
     } else if (isShortSpan) {
       if (section === 'intro' || section === 'outro' || section === 'beatless' || rawEnergy < 0.38) {
-        preferredOrder = [8, 6, 4];
+        preferredOrder = scaleSteps([8, 6, 4]);
       } else if (section === 'drop' || rawEnergy >= 0.66) {
-        preferredOrder = allowShortPhotoPunch ? [1, 2, 4] : [2, 4, 6];
+        preferredOrder = scaleSteps(allowShortPhotoPunch ? [2, 4, 6] : [2, 4, 6]);
       } else {
-        preferredOrder = allowShortPhotoPunch ? [2, 4, 6] : [4, 6, 8];
+        preferredOrder = scaleSteps(allowShortPhotoPunch ? [2, 4, 6] : [4, 6, 8]);
       }
     } else {
       // Full-track narrative phrasing adapted per section & editorial profile
@@ -4513,10 +4553,13 @@ export function generateAutoClipPlan(
         editorialProfile === 'cinema_flow' ||
         editorialProfile === 'trailer';
       if (allowShortPhotoPunch) {
-        preferredOrder =
-          rawEnergy >= 0.68 && beatSec >= 0.45 ? [2, 1, 4, 6] : [2, 4, 6, 8];
+        preferredOrder = scaleSteps(
+          rawEnergy >= 0.68 && musicalBeatSec >= 0.45 && section === 'drop'
+            ? [2, 4, 6]
+            : [2, 4, 6, 8]
+        );
       } else if (section === 'intro') {
-        preferredOrder =
+        preferredOrder = scaleSteps(
           editorialProfile === 'edm_drop'
             ? takeOpeningRoll < 0.34
               ? [6, 8, 4, 12]
@@ -4539,55 +4582,79 @@ export function generateAutoClipPlan(
                   ? [8, 6, 4, 12]
                   : takeOpeningRoll < 0.68
                     ? [6, 8, 12, 4]
-                    : [12, 8, 6, 4];
+                    : [12, 8, 6, 4]
+        );
       } else if (section === 'outro') {
-        preferredOrder = isSlowEditorial
-          ? [12, 16, 8, 20]
-          : hasRealAudioSignals && rawEnergy < 0.34
-            ? [12, 8, 16, 6]
-            : [8, 6, 12, 4];
+        preferredOrder = scaleSteps(
+          isSlowEditorial
+            ? [12, 16, 8, 20]
+            : hasRealAudioSignals && rawEnergy < 0.34
+              ? [12, 8, 16, 6]
+              : [8, 6, 12, 4]
+        );
       } else if (section === 'drop') {
-        preferredOrder =
+        preferredOrder = scaleSteps(
           editorialProfile === 'edm_drop'
-            ? [2, 4, 6, 1]
+            ? [2, 4, 6]
             : editorialProfile === 'trailer'
               ? [4, 2, 6, 8]
               : takeSyncopationPref > 0.55
                 ? [4, 6, 8, 2]
-                : [6, 4, 8, 12];
+                : [6, 4, 8]
+        );
       } else if (editorialProfile === 'crescendo') {
         const trackProg = (beatTimes[bIdx] - startOffsetSec) / Math.max(1, totalSpanSec);
-        preferredOrder =
-          trackProg < 0.35 ? [12, 16, 8] : trackProg < 0.68 ? [8, 6, 12, 4] : [4, 6, 2, 8];
+        preferredOrder = scaleSteps(
+          trackProg < 0.35 ? [12, 16, 8] : trackProg < 0.68 ? [8, 6, 12, 4] : [4, 6, 2, 8]
+        );
       } else if (editorialProfile === 'trailer') {
-        preferredOrder = rawEnergy >= 0.55 ? [4, 6, 2, 8] : [12, 8, 16, 6];
+        preferredOrder = scaleSteps(rawEnergy >= 0.55 ? [4, 6, 2, 8] : [12, 8, 16, 6]);
       } else if (editorialProfile === 'edm_drop') {
-        preferredOrder = rawEnergy >= 0.52 ? [4, 2, 6, 8] : [6, 4, 8, 2];
+        preferredOrder = scaleSteps(rawEnergy >= 0.52 ? [4, 2, 6, 8] : [6, 4, 8, 2]);
       } else if (rawEnergy < 0.36) {
-        preferredOrder = isSlowEditorial
-          ? [12, 16, 8, 20]
-          : hasRealAudioSignals
-            ? [12, 8, 6, 16]
-            : [8, 6, 12, 4];
+        preferredOrder = scaleSteps(
+          isSlowEditorial
+            ? [12, 16, 8, 20]
+            : hasRealAudioSignals
+              ? [12, 8, 6, 16]
+              : [8, 6, 12, 4]
+        );
       } else if (rawEnergy < 0.64) {
-        preferredOrder = avgTargetPerFile >= 9 ? [8, 6, 12, 4] : [6, 8, 4, 12];
+        preferredOrder = scaleSteps(avgTargetPerFile >= 9 ? [8, 6, 12, 4] : [6, 8, 4, 12]);
       } else {
-        preferredOrder = [4, 8, 6, 12];
+        preferredOrder = scaleSteps([4, 8, 6, 12]);
       }
     }
 
     const effectiveMinBound = allowShortPhotoPunch
-      ? Math.min(minClipBound, beatSec >= 0.45 && rawEnergy >= 0.68 ? beatSec : beatSec * 2)
+      ? Math.min(
+          minClipBound,
+          rhythm === 'auto' && minClipBound >= 1.5
+            ? Math.max(0.88, musicalBeatSec * 1.85)
+            : rawEnergy >= 0.68 && musicalBeatSec >= 0.45
+              ? musicalBeatSec
+              : musicalBeatSec * 2
+        )
       : minClipBound;
     const minSteps = Math.max(1, Math.ceil(effectiveMinBound / beatSec - 0.05));
     const maxSteps = Math.max(minSteps, Math.floor(maxClipBound / beatSec + 0.05));
+    // Section-aware upper phrase cap in `auto` rhythm so random jitter never selects sluggish 10-12s holds in active sections
+    const naturalCapSec =
+      rhythm === 'smooth' || editorialProfile === 'dream' || editorialProfile === 'cinema_flow' || section === 'beatless'
+        ? maxClipBound
+        : section === 'intro' || section === 'outro' || (!isGridOnlySync && rawEnergy < 0.36)
+          ? Math.min(maxClipBound, 7.2)
+          : section === 'drop' || rawEnergy >= 0.72
+            ? Math.min(maxClipBound, 4.6)
+            : Math.min(maxClipBound, 6.2);
+    const naturalMaxSteps = Math.max(minSteps, Math.min(maxSteps, Math.floor(naturalCapSec / beatSec + 0.15)));
     const clampedPreferred = Array.from(
       new Set(preferredOrder.map((s) => Math.max(minSteps, Math.min(maxSteps, s))))
     );
     const candSet = new Set<number>(clampedPreferred);
 
     // Ensure nextDropDelta or major section boundary can be landed directly
-    const maxDirectDropStep = isShortSpan ? Math.min(maxSteps, 8) : Math.min(maxSteps, 12);
+    const maxDirectDropStep = isShortSpan ? Math.min(maxSteps, 8 * beatSubdiv) : Math.min(maxSteps, 12 * beatSubdiv);
     if (nextDropDelta >= minSteps && nextDropDelta <= maxDirectDropStep && rhythm !== 'beats_1') {
       candSet.add(nextDropDelta);
     }
@@ -4602,20 +4669,21 @@ export function generateAutoClipPlan(
     }
 
     if (enforceBarGrid) {
-      const phaseRem = ((bIdx - barAnchorIdx) % 4 + 4) % 4;
-      const firstBarStep = phaseRem === 0 ? 4 : 4 - phaseRem;
-      const barExtMax = isShortSpan ? Math.min(maxSteps, 8) : maxSteps;
-      for (let s = firstBarStep; s <= barExtMax; s += 4) {
+      const phaseRem = ((bIdx - barAnchorIdx) % barBeats + barBeats) % barBeats;
+      const firstBarStep = phaseRem === 0 ? barBeats : barBeats - phaseRem;
+      const barExtMax = isShortSpan ? Math.min(naturalMaxSteps, 8 * beatSubdiv) : naturalMaxSteps;
+      for (let s = firstBarStep; s <= barExtMax; s += barBeats) {
         if (s >= minSteps) candSet.add(s);
       }
-      if (!isShortSpan && maxSteps >= 6 && minSteps <= 6 && rhythm !== 'smooth') {
-        candSet.add(6);
+      const stepSix = 6 * beatSubdiv;
+      if (!isShortSpan && naturalMaxSteps >= stepSix && minSteps <= stepSix && rhythm !== 'smooth') {
+        candSet.add(stepSix);
       }
     }
     if (candSet.size === 0 || !enforceBarGrid) {
       candSet.add(minSteps);
-      if (maxSteps > minSteps && candSet.size < 2) {
-        candSet.add(Math.round((minSteps + maxSteps) / 2));
+      if (naturalMaxSteps > minSteps && candSet.size < 2) {
+        candSet.add(Math.round((minSteps + naturalMaxSteps) / 2));
       }
     }
 
@@ -4629,8 +4697,8 @@ export function generateAutoClipPlan(
       const barOrHalfBar = candidates.filter((s) => {
         if (s === nextDropDelta || s === nextBoundaryDelta) return true;
         const nextIdx = Math.min(beatTimes.length - 1, bIdx + s);
-        const halfBar = ((nextIdx - barAnchorIdx) % 2 + 2) % 2 === 0;
-        return isDownbeatIndex(nextIdx) || (s === 6 && halfBar);
+        const halfBar = ((nextIdx - barAnchorIdx) % halfBarBeats + halfBarBeats) % halfBarBeats === 0;
+        return isDownbeatIndex(nextIdx) || (s === 6 * beatSubdiv && halfBar);
       });
       if (barOrHalfBar.length > 0) {
         candidates = barOrHalfBar;
@@ -4644,16 +4712,16 @@ export function generateAutoClipPlan(
     // multiple regenerations genuinely vary cut rhythm without violating musical phrasing.
     const jitterByStep = new Map<number, number>();
     if (shouldShuffle && !isRigidBeatFlash && candidates.length > 1) {
-      const openingBoost = bIdx < 12 ? 0.26 : 0;
+      const openingBoost = bIdx < 12 ? 0.14 : 0;
       for (const s of candidates) {
-        jitterByStep.set(s, (rng() - 0.5) * (0.54 + openingBoost));
+        jitterByStep.set(s, (rng() - 0.5) * (0.36 + openingBoost));
       }
     }
 
     candidates.sort((a, b) => {
       if (allowShortPhotoPunch) {
-        const aShort = a <= 2;
-        const bShort = b <= 2;
+        const aShort = a <= halfBarBeats;
+        const bShort = b <= halfBarBeats;
         if (aShort !== bShort) return aShort ? -1 : 1;
       }
       const idxA = Math.min(beatTimes.length - 1, bIdx + a);
@@ -4673,15 +4741,18 @@ export function generateAutoClipPlan(
       const musicalB = musicalScoreAt(idxB);
 
       const skipPenalty = (stepLen: number): number => {
-        if (hasCustomBarMode || isGridOnlySync || stepLen <= Math.max(2, minSteps)) return 0;
+        const overLen = stepLen > naturalMaxSteps ? (stepLen - naturalMaxSteps) * 0.12 : 0;
+        if (hasCustomBarMode || isGridOnlySync || stepLen <= Math.max(2 * beatSubdiv, minSteps)) {
+          return overLen;
+        }
         if (nextDropDelta > 0 && stepLen > nextDropDelta) {
-          return 0.78; // Never overshoot an incoming drop impact!
+          return 0.78 + overLen; // Never overshoot an incoming drop impact!
         }
         if (nextBoundaryDelta > 0 && arrangementDynamics >= 0.45 && stepLen > nextBoundaryDelta) {
-          return 0.48 * dynWeight;
+          return 0.48 * dynWeight + overLen;
         }
         let maxDropJump = 0;
-        for (let m = bIdx + Math.max(4, minSteps); m < Math.min(beatTimes.length - 1, bIdx + stepLen); m++) {
+        for (let m = bIdx + Math.max(barBeats, minSteps); m < Math.min(beatTimes.length - 1, bIdx + stepLen); m++) {
           const dE = (phraseEnergy[m] ?? rawEnergy) - rawEnergy;
           const mPeak = (beatStrength[m] ?? onsetAccent[m] ?? 0) * 0.5 + (vocalMelodyFlux[m] ?? melodicNovelty[m] ?? 0) * 0.5;
           if (
@@ -4693,7 +4764,7 @@ export function generateAutoClipPlan(
             maxDropJump = Math.max(maxDropJump, 0.36 * Math.max(0.5, arrangementDynamics));
           }
         }
-        return maxDropJump;
+        return maxDropJump + overLen;
       };
 
       const monotonyPenalty = (stepLen: number): number => {
@@ -4712,10 +4783,10 @@ export function generateAutoClipPlan(
       const rankA = clampedPreferred.indexOf(a);
       const rankB = clampedPreferred.indexOf(b);
       const decay = hasCustomBarMode ? 0.14 : 0.09;
-      const prefA = rankA >= 0 ? Math.max(0.2, 1 - rankA * decay) : 0.16;
-      const prefB = rankB >= 0 ? Math.max(0.2, 1 - rankB * decay) : 0.16;
-      const barA = isDownbeatIndex(idxA) ? 0.32 : ((idxA - barAnchorIdx) % 2 + 2) % 2 === 0 ? 0.12 : 0;
-      const barB = isDownbeatIndex(idxB) ? 0.32 : ((idxB - barAnchorIdx) % 2 + 2) % 2 === 0 ? 0.12 : 0;
+      const prefA = rankA >= 0 ? Math.max(0.2, 1 - rankA * decay) : 0.12;
+      const prefB = rankB >= 0 ? Math.max(0.2, 1 - rankB * decay) : 0.12;
+      const barA = isDownbeatIndex(idxA) ? 0.32 : ((idxA - barAnchorIdx) % halfBarBeats + halfBarBeats) % halfBarBeats === 0 ? 0.12 : 0;
+      const barB = isDownbeatIndex(idxB) ? 0.32 : ((idxB - barAnchorIdx) % halfBarBeats + halfBarBeats) % halfBarBeats === 0 ? 0.12 : 0;
 
       const weightMusical = isGridOnlySync
         ? 0.22
@@ -4879,6 +4950,14 @@ export function generateAutoClipPlan(
     const stepSpan = Math.max(1, chosenSlot.beatEndIdx - chosenSlot.beatStartIdx);
     recentSteps.push(stepSpan);
     if (recentSteps.length > 4) recentSteps.shift();
+    if (chosenSlot.dur <= shortBeatMaxSec + 0.04 || stepSpan <= halfBarBeats) {
+      consecutiveShortPunches++;
+      if (allowShortPhotoPunch) {
+        shortPhotoPunchSlotsCreated++;
+      }
+    } else {
+      consecutiveShortPunches = 0;
+    }
     stage1SlotOrd++;
     workingSlots.push(chosenSlot);
     beatIdx = chosenSlot.beatEndIdx;
@@ -4998,7 +5077,7 @@ export function generateAutoClipPlan(
     allShortPool || totalSpanSec < 26
       ? Math.max(0.45, Math.min(1.0, minClipBound * 0.5))
       : enforceBarGrid
-        ? Math.max(beatSec * 2, Math.min(minClipBound, beatSec * 4))
+        ? Math.max(musicalBeatSec * 2, Math.min(minClipBound, barBeats * beatSec))
         : Math.max(0.45, minClipBound * 0.85);
 
   const isTrimmedOk = (v: PoolVideo, dur: number, preferTrimmedSlice: boolean): boolean => {
@@ -5521,11 +5600,17 @@ export function generateAutoClipPlan(
       trType = 'cut';
     }
 
-    // Tighten tight short punches (< ~1.35 beats) to clean hard cuts unless explicit dissolve is selected
+    // Tighten active short punches to clean hard cuts unless explicit dissolve is selected,
+    // while keeping gentle calm-section dissolves intact.
+    const activeQuickFloor =
+      !isCalmSection && slot.energy >= 0.38
+        ? Math.max(1.25, musicalBeatSec * 2.15)
+        : Math.max(0.75, beatSec * 1.35);
     if (
       trType !== 'cut' &&
       transitionStyle !== 'dissolve' &&
-      slot.dur < Math.max(0.75, beatSec * 1.35)
+      rhythm !== 'smooth' &&
+      slot.dur < activeQuickFloor
     ) {
       trType = 'cut';
     }
@@ -5585,18 +5670,21 @@ export function generateAutoClipPlan(
     if (motionLevel !== 'off' && !isShortPunchPhoto) {
       const camPattern = slotIdx % 4;
       if (motionLevel === 'gentle') {
-        const pushAmt = Math.max(0.022, Math.min(0.039, 0.018 + slot.cutImpact * 0.021));
+        const pushAmt = Math.max(0.026, Math.min(0.039, 0.022 + slot.cutImpact * 0.017));
         scaleStart = 1.0;
         if (camPattern === 0) {
           scaleEnd = Number((1 + pushAmt).toFixed(3));
         } else if (camPattern === 1) {
           scaleEnd = Number((1 + pushAmt * 0.92).toFixed(3));
+          panStartX = -0.006;
           panEndX = 0.011;
         } else if (camPattern === 2) {
           scaleEnd = Number((1 + pushAmt * 0.88).toFixed(3));
+          panStartY = 0.005;
           panEndY = -0.008;
         } else {
           scaleEnd = Number((1 + pushAmt * 0.92).toFixed(3));
+          panStartX = 0.006;
           panEndX = -0.011;
         }
       } else {
@@ -5711,6 +5799,37 @@ export function generateAutoClipPlan(
         isPreDrop: slot.isPreDrop,
       },
     ];
+  };
+
+  const polishPlacementBoundaries = (
+    list: AutoBeatSlicePlacement[]
+  ): AutoBeatSlicePlacement[] => {
+    if (transitionStyle !== 'dissolve' && transitionStyle !== 'cuts_only' && rhythm !== 'beats_1' && rhythm !== 'smooth') {
+      const quickThresh = Math.max(1.35, musicalBeatSec * 2.2);
+      const calmStartSet = new Set<string>();
+      for (const ws of workingSlots) {
+        if (ws.section === 'intro' || ws.section === 'beatless' || ws.section === 'outro' || ws.energy < 0.38) {
+          calmStartSet.add(ws.startSec.toFixed(3));
+        }
+      }
+      for (let i = 0; i < list.length - 1; i++) {
+        const cur = list[i];
+        const nxt = list[i + 1];
+        const curIsCalm = cur.transitionOut === 'crossfade' && calmStartSet.has(cur.startSec.toFixed(3));
+        if (curIsCalm) continue;
+        if (cur.durationSec < quickThresh || nxt.durationSec < quickThresh) {
+          if (
+            cur.transitionOut === 'crossfade' ||
+            cur.transitionOut === 'dip_black' ||
+            cur.transitionOut === 'zoom_cross'
+          ) {
+            cur.transitionOut = 'cut';
+            cur.transitionDurationSec = 0;
+          }
+        }
+      }
+    }
+    return list;
   };
 
   if (!shouldShuffle) {
@@ -5838,11 +5957,11 @@ export function generateAutoClipPlan(
       sIdx++;
     }
 
-    return placements;
+    return polishPlacementBoundaries(placements);
   }
 
   const isShortBeatSlot = (slot: MusicalSlot): boolean =>
-    slot.dur <= shortBeatMaxSec || slot.beatEndIdx - slot.beatStartIdx <= 2;
+    slot.dur <= shortBeatMaxSec || slot.beatEndIdx - slot.beatStartIdx <= halfBarBeats;
 
   const filterByMixedPriority = (
     list: PoolAsset[],
@@ -6085,13 +6204,14 @@ export function generateAutoClipPlan(
         avgNeededPerPhoto: curAvgNeededPhoto,
       });
 
-      // Showcase unused photos on crisp 1-2 beat punches rather than slicing already-shown videos a 2nd/3rd time
+      // Showcase unused photos on crisp punch cuts (never micro-chopping if recent clips were photos or slot gets < 1.0s)
       if (
-        curAvgNeededPhoto <= Math.max(shortBeatMaxSec, beatSec * 3.0) &&
+        curAvgNeededPhoto <= Math.max(shortBeatMaxSec, musicalBeatSec * 3.0) &&
         hasMixedPool &&
         mediaPriority !== 'video_first' &&
         eligible.length > 0 &&
         eligible.every((e) => e.kind === 'video' && (usageCountByKey.get(e.contentKey) ?? 0) >= 1) &&
+        (placements.length === 0 || placements[placements.length - 1].durationSec > shortBeatMaxSec) &&
         poolImages.some(
           (img) =>
             !usedImageKeys.has(img.contentKey) &&
@@ -6100,17 +6220,26 @@ export function generateAutoClipPlan(
       ) {
         if (
           !isShortBeatSlot(slot) &&
-          slot.beatEndIdx - slot.beatStartIdx >= 3 &&
+          slot.beatEndIdx - slot.beatStartIdx >= 3 * beatSubdiv &&
           slot.section !== 'beatless' &&
           splitGuard < maxStrictSplits
         ) {
-          const punchBeats = beatSec * 2 <= shortBeatMaxSec + 0.02 ? 2 : 1;
+          const punchBeats =
+            beatSec * (2 * beatSubdiv) <= shortBeatMaxSec + 0.02 ? 2 * beatSubdiv : beatSubdiv;
           const splitIdx = slot.beatEndIdx - punchBeats;
           if (splitIdx > slot.beatStartIdx) {
             const splitT = Number(beatTimes[splitIdx].toFixed(3));
             const leftDur = Number((splitT - slot.startSec).toFixed(3));
             const rightDur = Number((slot.startSec + slot.dur - splitT).toFixed(3));
-            if (leftDur >= 0.4 && rightDur >= 0.35 && rightDur <= shortBeatMaxSec + 0.02) {
+            const minPunchRight =
+              rhythm === 'auto' && minClipBound >= 1.5
+                ? Math.max(0.85, musicalBeatSec * 1.8)
+                : 0.35;
+            if (
+              leftDur >= Math.max(0.95, musicalBeatSec * 1.9) &&
+              rightDur >= minPunchRight &&
+              rightDur <= shortBeatMaxSec + 0.02
+            ) {
               splitGuard++;
               const midImpact = computeCutImpactAtBeat(splitIdx, slot.cutImpact);
               const remainingVideosHaveSlices = poolVideos.some(
@@ -6179,13 +6308,13 @@ export function generateAutoClipPlan(
         }
       }
       // If only unused photos remain once videos are spent and slot exceeds photo target duration, split smoothly on beats
-      // while scaling photo durations cleanly against remaining timeline budget in strictSingleUse mode.
+      // while preserving readable pacing (>= 1.05s or minClipBound * 0.65) in strictSingleUse mode.
       if (
         hasMixedPool &&
         mediaPriority !== 'video_first' &&
         eligible.length > 0 &&
         eligible.every((e) => e.kind === 'image') &&
-        slot.beatEndIdx - slot.beatStartIdx >= 2 &&
+        slot.beatEndIdx - slot.beatStartIdx >= 2 * beatSubdiv &&
         splitGuard < maxStrictSplits
       ) {
         const isCalmPhotoSlot =
@@ -6195,27 +6324,31 @@ export function generateAutoClipPlan(
           (slot.section === 'verse' && slot.energy < 0.62);
         const basePhotoCap =
           rhythm === 'beats_1' || rhythm === 'beats_2'
-            ? Math.max(shortBeatMaxSec, beatSec * 2.4)
+            ? Math.max(shortBeatMaxSec, musicalBeatSec * 2.4)
             : isCalmPhotoSlot && strictSingleUse
-              ? Math.max(minClipBound, shortBeatMaxSec, beatSec * 4.2)
-              : Math.max(shortBeatMaxSec, beatSec * 2.4);
+              ? Math.max(minClipBound, shortBeatMaxSec, musicalBeatSec * 4.2, 2.2)
+              : Math.max(minClipBound * 0.85, shortBeatMaxSec, musicalBeatSec * 3.0, 1.65);
         const photoSplitThreshold =
           curAvgNeededPhoto > 0.25
             ? Math.min(maxClipBound, Math.max(basePhotoCap, curAvgNeededPhoto * 1.65))
             : basePhotoCap;
 
         if (slot.dur > photoSplitThreshold) {
+          const readableMinFloor =
+            rhythm === 'beats_1' || rhythm === 'beats_2'
+              ? 0.42
+              : Math.max(0.95, minClipBound * 0.6, musicalBeatSec * 1.9);
           const photoFloor =
             curAvgNeededPhoto > 0.25
               ? Math.max(
-                  0.42,
-                  Math.min(maxClipBound * 0.72, Math.max(beatSec * 1.8, curAvgNeededPhoto * 0.92))
+                  readableMinFloor,
+                  Math.min(maxClipBound * 0.72, Math.max(musicalBeatSec * 2.0, curAvgNeededPhoto * 0.92))
                 )
               : Math.max(
-                  0.42,
+                  readableMinFloor,
                   rhythm === 'beats_1' || rhythm === 'beats_2' || slot.section === 'drop' || !strictSingleUse
-                    ? Math.min(beatSec * 1.8, shortBeatMaxSec * 0.85)
-                    : Math.min(minClipBound * 0.9, beatSec * 3.8)
+                    ? Math.min(musicalBeatSec * 2.1, shortBeatMaxSec * 0.85)
+                    : Math.min(minClipBound * 0.95, musicalBeatSec * 3.8)
                 );
           const photoPair = splitSlotAtBeat(slot, photoFloor);
           if (photoPair) {
@@ -6239,7 +6372,7 @@ export function generateAutoClipPlan(
       lastKey = chosen.contentKey;
       sIdx++;
     }
-    return placements;
+    return polishPlacementBoundaries(placements);
   }
 
   // Pass A (fillToTargetEnd === true): Showcase every unique source file first,
@@ -6404,6 +6537,75 @@ export function generateAutoClipPlan(
     }
   }
 
+  // Coalesce unassigned orphan sub-second punch slots when photos are exhausted,
+  // preventing awkward ~0.5s video blinks between multi-second video shots while
+  // never collapsing valid 2-beat punch slots or photo separators between identical videos.
+  const minVideoBlinkFloor =
+    rhythm === 'beats_1' || rhythm === 'beats_2'
+      ? 0
+      : Math.min(0.85, Math.max(0.65, musicalBeatSec * 1.7));
+  if (minVideoBlinkFloor > 0 && hasUsableVideos && !(hasMixedPool && uniquePoolVideosCount <= 1)) {
+    const anyUnusedPhotoLeft = poolImages.some((img) => !usedImageKeys.has(img.contentKey));
+    if (!anyUnusedPhotoLeft) {
+      for (let i = 0; i < workingSlots.length; i++) {
+        if (assigned[i] !== null) continue;
+        const slot = workingSlots[i];
+        if (slot.dur >= minVideoBlinkFloor) continue;
+        // Try merging with adjacent unassigned slot first, then adjacent assigned video slot if safe
+        if (
+          i + 1 < workingSlots.length &&
+          assigned[i + 1] === null &&
+          slot.dur + workingSlots[i + 1].dur <= hardMaxDur + 1.2
+        ) {
+          const next = workingSlots[i + 1];
+          workingSlots.splice(i, 2, {
+            startSec: slot.startSec,
+            dur: Number((slot.dur + next.dur).toFixed(3)),
+            beatStartIdx: slot.beatStartIdx,
+            beatEndIdx: next.beatEndIdx,
+            energy: Math.max(slot.energy, next.energy),
+            cutImpact: next.cutImpact,
+            section: next.section,
+            isPreDrop: next.isPreDrop,
+          });
+          assigned.splice(i, 2, null);
+          i--;
+          continue;
+        }
+        const prevAssigned = i > 0 ? assigned[i - 1] : null;
+        const nextAssigned = i + 1 < assigned.length ? assigned[i + 1] : null;
+        const createsAdjRepeat =
+          prevAssigned !== null &&
+          nextAssigned !== null &&
+          binKeyById.get(prevAssigned.binItemId) === binKeyById.get(nextAssigned.binItemId);
+        if (
+          prevAssigned !== null &&
+          !createsAdjRepeat &&
+          binItems.find((b) => b.id === prevAssigned.binItemId)?.kind === 'video' &&
+          workingSlots[i - 1].dur + slot.dur <= hardMaxDur + 1.2
+        ) {
+          const prevSlot = workingSlots[i - 1];
+          const mergedDur = Number((prevSlot.dur + slot.dur).toFixed(3));
+          const asset = pool.find((p) => p.binItem.id === prevAssigned.binItemId);
+          const maxSafeEnd = asset && asset.kind === 'video' ? asset.initEnd : prevAssigned.sourceStartSec + mergedDur * prevAssigned.playbackRate;
+          if (
+            prevAssigned.sourceStartSec + mergedDur * prevAssigned.playbackRate <=
+            maxSafeEnd + 0.05
+          ) {
+            prevSlot.dur = mergedDur;
+            prevSlot.beatEndIdx = slot.beatEndIdx;
+            prevSlot.isPreDrop = slot.isPreDrop;
+            prevAssigned.durationSec = mergedDur;
+            workingSlots.splice(i, 1);
+            assigned.splice(i, 1);
+            i--;
+            continue;
+          }
+        }
+      }
+    }
+  }
+
   // Pass B: Exhaustion fallback ONLY after unique footage is depleted; maintains video priority on long slots
   // and photo priority on short beat punches while keeping least-used, max-distance cooled files and 0 adjacent repeats.
   let passBSplitCount = 0;
@@ -6430,16 +6632,17 @@ export function generateAutoClipPlan(
       !isShortBeatSlot(slot) &&
       uniquePoolVideosCount >= 2 &&
       poolVideos.every((v) => v.contentKey === prevKey || v.contentKey === nextKey) &&
-      slot.beatEndIdx - slot.beatStartIdx >= 3 &&
+      slot.beatEndIdx - slot.beatStartIdx >= 3 * beatSubdiv &&
       passBSplitCount < workingSlots.length
     ) {
-      const punchBeats = beatSec * 2 <= shortBeatMaxSec + 0.01 ? 2 : 1;
+      const punchBeats =
+        beatSec * (2 * beatSubdiv) <= shortBeatMaxSec + 0.01 ? 2 * beatSubdiv : beatSubdiv;
       const splitIdx = slot.beatEndIdx - punchBeats;
       if (splitIdx > slot.beatStartIdx) {
         const splitT = Number(beatTimes[splitIdx].toFixed(3));
         const leftDur = Number((splitT - slot.startSec).toFixed(3));
         const rightDur = Number((slot.startSec + slot.dur - splitT).toFixed(3));
-        if (leftDur >= 0.45 && rightDur >= 0.4 && rightDur <= shortBeatMaxSec + 0.01) {
+        if (leftDur >= 0.85 && rightDur >= 0.8 && rightDur <= shortBeatMaxSec + 0.01) {
           passBSplitCount++;
           const midImpact =
             (onsetAccent[splitIdx] ?? slot.cutImpact) * 0.55 +
@@ -6511,7 +6714,7 @@ export function generateAutoClipPlan(
         const splitT = Number(beatTimes[midBeatIdx].toFixed(3));
         const leftDur = Number((splitT - slot.startSec).toFixed(3));
         const rightDur = Number((slot.startSec + slot.dur - splitT).toFixed(3));
-        if (leftDur >= 0.4 && rightDur >= 0.4) {
+        if (leftDur >= 0.45 && rightDur >= 0.45) {
           passBSplitCount++;
           const midImpact =
             (onsetAccent[midBeatIdx] ?? slot.cutImpact) * 0.55 +
@@ -6577,7 +6780,8 @@ export function generateAutoClipPlan(
     const p = assigned[i];
     if (p) finalPlacements.push(p);
   }
-  return finalPlacements;
+
+  return polishPlacementBoundaries(finalPlacements);
 }
 
 /**
@@ -6636,17 +6840,25 @@ export function getMediaContentSignature(
     : `url:${item.url}`;
 }
 
+export interface AutoReplaceClipOptions {
+  /** Ordered list (oldest -> newest) of canonical content signatures recently rejected in this timeline slot */
+  recentRejectedSignatures?: string[];
+  /** Previously tried video slices in this slot so same-video retries explore fresh segments */
+  recentVideoSlicesBySignature?: Map<string, Array<[number, number]>>;
+}
+
 /**
  * Picks an automatic replacement clip from Media Bin for a timeline clip,
  * avoiding both the current clip and adjacent timeline neighbors while
- * selecting an unused/distant source segment for video clips.
+ * rotating across the full Media Bin without getting trapped in small loops.
  */
 export function pickAutoReplacementForTimelineClip(
   targetClip: VisualMediaState,
   timelineItems: VisualMediaState[],
   binItems: MediaBinItem[],
   excludeEdgeSec = 5,
-  rng: () => number = Math.random
+  rng: () => number = Math.random,
+  options: AutoReplaceClipOptions = {}
 ): AutoReplaceClipResult | null {
   if (binItems.length === 0) return null;
   const targetIdx = timelineItems.findIndex((c) => c.id === targetClip.id);
@@ -6684,6 +6896,13 @@ export function pickAutoReplacementForTimelineClip(
     list.push([s, e]);
     usedSlicesBySig.set(targetSig, list);
   }
+  if (options.recentVideoSlicesBySignature) {
+    for (const [sig, ranges] of options.recentVideoSlicesBySignature.entries()) {
+      const list = usedSlicesBySig.get(sig) ?? [];
+      list.push(...ranges);
+      usedSlicesBySig.set(sig, list);
+    }
+  }
 
   // Deduplicate identical bin uploads by content signature so duplicate files don't bias weight
   const uniqueBySig = new Map<string, MediaBinItem>();
@@ -6709,22 +6928,54 @@ export function pickAutoReplacementForTimelineClip(
       : stage2;
   const stage3 = nonPingPong.length > 0 ? nonPingPong : stage2;
 
+  const recentHistory = options.recentRejectedSignatures ?? [];
+  const recentSet = new Set(recentHistory);
+  const unseenInSlot = stage3.filter((b) => !recentSet.has(getMediaContentSignature(b)));
+
+  // If all stage3 items were already tried in this slot, exclude only the most recently seen batch
+  // and rank remaining items oldest-seen first so rotation spans the full bin smoothly without A<->B ping-pong.
+  let candidatePool: MediaBinItem[];
+  if (unseenInSlot.length > 0) {
+    candidatePool = unseenInSlot;
+  } else if (stage3.length > 1 && recentHistory.length > 0) {
+    const coolBanCount = Math.min(stage3.length - 1, Math.max(1, Math.floor(stage3.length * 0.5)));
+    const recentCoolBan = new Set(recentHistory.slice(-coolBanCount));
+    const cooled = stage3.filter((b) => !recentCoolBan.has(getMediaContentSignature(b)));
+    candidatePool = cooled.length > 0 ? cooled : stage3;
+  } else {
+    candidatePool = stage3;
+  }
+
   const slotDur = Math.max(0.4, targetClip.durationSec || 4);
   const preferVideo = slotDur > 2.6;
-  const minUsage = Math.min(...stage3.map((b) => usageBySig.get(getMediaContentSignature(b)) ?? 0));
-  const leastUsed = stage3.filter(
-    (b) => (usageBySig.get(getMediaContentSignature(b)) ?? 0) <= minUsage + 1
+  const minUsage = Math.min(...candidatePool.map((b) => usageBySig.get(getMediaContentSignature(b)) ?? 0));
+  const broadMinTier = candidatePool.filter(
+    (b) => (usageBySig.get(getMediaContentSignature(b)) ?? 0) <= minUsage + 2
   );
-  const scoredPool = (leastUsed.length > 0 ? leastUsed : stage3).map((b) => {
+  const activePool =
+    broadMinTier.length >= Math.min(4, candidatePool.length) ? broadMinTier : candidatePool;
+
+  const recentLastIndex = new Map<string, number>();
+  for (let idx = 0; idx < recentHistory.length; idx++) {
+    recentLastIndex.set(recentHistory[idx], idx);
+  }
+
+  const scoredPool = activePool.map((b) => {
     const sig = getMediaContentSignature(b);
     const uses = usageBySig.get(sig) ?? 0;
-    let score = -uses * 2.0 + rng() * 1.4;
+    const relUses = Math.max(0, uses - minUsage);
+    // Keep random spread larger than kind/usage weights so all fresh candidates rotate cleanly
+    let score = -relUses * 0.55 + rng() * 1.9;
+    const lastTriedIdx = recentLastIndex.get(sig);
+    if (lastTriedIdx !== undefined && recentHistory.length > 0) {
+      score -= ((lastTriedIdx + 1) / recentHistory.length) * 1.6;
+    }
     if (preferVideo && b.kind === 'video') {
       const safe = resolveSafeVideoSourceRange(b, excludeEdgeSec);
       const rate = Math.max(0.25, Math.min(4, b.defaultPlaybackRate ?? 1.0));
-      score += safe.usableSpanSec / rate >= slotDur ? 2.2 : 0.8;
+      score += safe.usableSpanSec / rate >= slotDur ? 0.95 : 0.45;
     } else if (!preferVideo && b.kind === 'image') {
-      score += 1.2;
+      score += 0.65;
     }
     return { item: b, score };
   });

@@ -47,6 +47,7 @@ import {
   findManualInsertionSlot,
   generateAutoClipPlan,
   generateDemoAudioBuffer,
+  getMediaContentSignature,
   getNormalizedManualClipIntervals,
   getTimelineSpanSec,
   insertManualClipAtAnchor,
@@ -326,6 +327,8 @@ export default function App() {
   const audioBlobKeyRef = useRef<string | undefined>(undefined);
   const priorGenAvoidUrlsRef = useRef<Set<string>>(new Set());
   const priorGenAvoidRangesRef = useRef<Map<string, Array<[number, number]>>>(new Map());
+  const autoReplaceHistoryRef = useRef<Map<string, string[]>>(new Map());
+  const autoReplaceSlicesRef = useRef<Map<string, Map<string, Array<[number, number]>>>>(new Map());
   const pastRef = useRef<HistorySnapshot[]>([]);
   const futureRef = useRef<HistorySnapshot[]>([]);
   const pendingBaseSnapshotRef = useRef<HistorySnapshot | null>(null);
@@ -2587,6 +2590,8 @@ export default function App() {
       }
 
       if (!isAppend) {
+        autoReplaceHistoryRef.current.clear();
+        autoReplaceSlicesRef.current.clear();
         // Track used footage across consecutive Replace generations so clicks stay fresh,
         // resetting cycled history smoothly once >= 88% of unique photos/ranges have rotated.
         const uniqueBinImgUrls = new Set(
@@ -2774,6 +2779,8 @@ export default function App() {
     const prevBin = mediaBinRef.current;
     priorGenAvoidUrlsRef.current.clear();
     priorGenAvoidRangesRef.current.clear();
+    autoReplaceHistoryRef.current.clear();
+    autoReplaceSlicesRef.current.clear();
     setMediaBin([]);
     for (const target of prevBin) {
       const usedElsewhere =
@@ -3206,7 +3213,24 @@ export default function App() {
           ? [...prev].sort((a, b) => (a.startSec ?? 0) - (b.startSec ?? 0))
           : prev;
 
-      const picked = pickAutoReplacementForTimelineClip(orig, timelineOrdered, binList, 5);
+      const origSig = getMediaContentSignature(orig);
+      const prevHist = autoReplaceHistoryRef.current.get(id) ?? [];
+      const historyWithOrig =
+        prevHist[prevHist.length - 1] === origSig ? prevHist : [...prevHist, origSig];
+      const sliceMap = autoReplaceSlicesRef.current.get(id) ?? new Map<string, Array<[number, number]>>();
+      if (orig.kind === 'video') {
+        const s0 = Math.max(0, orig.sourceStartSec || 0);
+        const e0 = s0 + Math.max(0.4, orig.durationSec || 4) * Math.max(0.25, orig.playbackRate || 1);
+        const list = sliceMap.get(origSig) ?? [];
+        list.push([Number(s0.toFixed(2)), Number(e0.toFixed(2))]);
+        if (list.length > 24) list.shift();
+        sliceMap.set(origSig, list);
+      }
+
+      const picked = pickAutoReplacementForTimelineClip(orig, timelineOrdered, binList, 5, Math.random, {
+        recentRejectedSignatures: historyWithOrig,
+        recentVideoSlicesBySignature: sliceMap,
+      });
       if (!picked) {
         showUndoToast(tFor(langRef.current).autoReplaceNoAltToast);
         return;
@@ -3245,6 +3269,13 @@ export default function App() {
             }
           : undefined,
       };
+
+      const maxHistCap = Math.max(12, new Set(binList.map((b) => getMediaContentSignature(b))).size * 2);
+      const nextHist = historyWithOrig.length > maxHistCap ? historyWithOrig.slice(-maxHistCap) : historyWithOrig;
+      autoReplaceHistoryRef.current.delete(id);
+      autoReplaceHistoryRef.current.set(replacement.id, nextHist);
+      autoReplaceSlicesRef.current.delete(id);
+      autoReplaceSlicesRef.current.set(replacement.id, sliceMap);
 
       const next = prev.map((c) => (c.id === id ? replacement : c));
       setMediaItems(next);
@@ -4820,6 +4851,8 @@ export default function App() {
         }
         priorGenAvoidUrlsRef.current.clear();
         priorGenAvoidRangesRef.current.clear();
+        autoReplaceHistoryRef.current.clear();
+        autoReplaceSlicesRef.current.clear();
         setMediaBin(nextBin);
         if (nextClips.length > 0) {
           let finalClips = nextClips;
