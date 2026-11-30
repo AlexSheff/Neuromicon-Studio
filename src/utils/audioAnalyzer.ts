@@ -1233,16 +1233,27 @@ export interface TrackBeatGrid {
  * Estimates track tempo (BPM) from 3-band perceptual onset flux (sub-bass kick + mid melody/snare + high attack)
  * with local adaptive baseline subtraction, harmonic comb autocorrelation, and transient-locked phase alignment.
  */
-export function detectTrackBpmAndBeats(
+interface BeatOnsetCurves {
+  clipDuration: number;
+  hopSec: number;
+  totalSteps: number;
+  onsets: Float32Array;
+  lowOnsets: Float32Array;
+  attackOnsets: Float32Array;
+  activeOnsetMean: number;
+  combAnchorThresh: number;
+}
+
+function computeBeatOnsetCurves(
   mono: Float32Array,
   sampleRate: number,
   trimStart: number,
   trimEnd: number,
   sensitivity: number
-): TrackBeatGrid {
+): BeatOnsetCurves | null {
   const clipDuration = Math.max(0.5, trimEnd - trimStart);
   if (mono.length === 0 || sampleRate <= 0) {
-    return { bpm: 0, beatSec: 0.5, beats: [] };
+    return null;
   }
 
   const hopSec = 0.01; // 100 Hz (10ms transient & tempo precision)
@@ -1308,7 +1319,7 @@ export function detectTrackBpmAndBeats(
   }
 
   if (maxRawOnset < 0.002) {
-    return { bpm: 0, beatSec: 0.5, beats: [] };
+    return null;
   }
 
   // Adaptive local baseline subtraction (±0.24s) sharpens real musical hits over sustained chords/drones
@@ -1343,20 +1354,171 @@ export function detectTrackBpmAndBeats(
     }
   }
   const activeOnsetMean = nonzeroCount > 0 ? onsetSum / nonzeroCount : maxRawOnset * 0.25;
+  const combAnchorThresh = Math.max(0.015, activeOnsetMean * 0.72);
 
-  // Autocorrelation across full double/half-octave range so 93..131 BPM gets symmetric harmonic support
+  return {
+    clipDuration,
+    hopSec,
+    totalSteps,
+    onsets,
+    lowOnsets,
+    attackOnsets,
+    activeOnsetMean,
+    combAnchorThresh,
+  };
+}
+
+function scoreOnsetComb(
+  curves: BeatOnsetCurves,
+  candBeatSec: number,
+  phaseStartSec: number,
+  neighborWeight = 0.28
+): number {
+  const { totalSteps, hopSec, clipDuration, onsets, lowOnsets, attackOnsets } = curves;
+  let score = 0;
+  let hits = 0;
+  for (let t = phaseStartSec; t < clipDuration; t += candBeatSec) {
+    const fIdx = Math.max(0, Math.min(totalSteps - 1.001, t / hopSec));
+    const i0 = Math.floor(fIdx);
+    const frac = fIdx - i0;
+    const i1 = Math.min(totalSteps - 1, i0 + 1);
+    const oCenter = onsets[i0] * (1 - frac) + onsets[i1] * frac;
+    const lCenter = lowOnsets[i0] * (1 - frac) + lowOnsets[i1] * frac;
+    const aCenter = attackOnsets[i0] * (1 - frac) + attackOnsets[i1] * frac;
+    const centerHit = oCenter * 0.44 + lCenter * 0.30 + aCenter * 0.54;
+    if (neighborWeight > 0) {
+      const iPrev = Math.max(0, i0 - 1);
+      const iNext = Math.min(totalSteps - 1, i0 + 1);
+      const neighborHit = Math.max(
+        onsets[iPrev] * 0.44 + lowOnsets[iPrev] * 0.30 + attackOnsets[iPrev] * 0.54,
+        onsets[iNext] * 0.44 + lowOnsets[iNext] * 0.30 + attackOnsets[iNext] * 0.54
+      );
+      score += Math.max(centerHit, neighborHit * neighborWeight);
+    } else {
+      score += centerHit;
+    }
+    hits++;
+  }
+  return hits > 0 ? score / hits : 0;
+}
+
+/**
+ * Finds true sub-bass kick phase and Bar-1 downbeat modulo-4 index for a user-supplied BPM.
+ */
+export function detectPhaseAndDownbeatAtBpm(
+  mono: Float32Array,
+  sampleRate: number,
+  trimStart: number,
+  trimEnd: number,
+  targetBpm: number,
+  sensitivity = 1.0
+): { anchorSec: number; downbeatOffset: number } | null {
+  if (targetBpm <= 0 || mono.length === 0 || sampleRate <= 0) return null;
+  const curves = computeBeatOnsetCurves(mono, sampleRate, trimStart, trimEnd, sensitivity);
+  if (!curves) return null;
+
+  const beatSec = 60 / Math.max(40, Math.min(240, targetBpm));
+  const phaseSteps = Math.max(1, Math.min(curves.totalSteps, Math.round(beatSec / curves.hopSec)));
+  let bestPhase = 0;
+  let bestScore = -1;
+  for (let ph = 0; ph < phaseSteps; ph++) {
+    const phSec = ph * curves.hopSec;
+    const s = scoreOnsetComb(curves, beatSec, phSec, 0.25);
+    if (s > bestScore) {
+      bestScore = s;
+      bestPhase = phSec;
+    }
+  }
+
+  let finePhase = bestPhase;
+  let fineScore = -1;
+  for (let dMs = -10; dMs <= 10; dMs += 2) {
+    const candPh = ((bestPhase + dMs * 0.001) % beatSec + beatSec) % beatSec;
+    const s = scoreOnsetComb(curves, beatSec, candPh, 0.2);
+    if (s > fineScore) {
+      fineScore = s;
+      finePhase = candPh;
+    }
+  }
+
+  const altHalfPhase = ((finePhase + beatSec * 0.5) % beatSec + beatSec) % beatSec;
+  const primarySharp = scoreOnsetComb(curves, beatSec, finePhase, 0);
+  const halfSharp = scoreOnsetComb(curves, beatSec, altHalfPhase, 0);
+  if (halfSharp > primarySharp * 1.12) {
+    finePhase = altHalfPhase;
+  }
+
+  if (finePhase > beatSec * 0.85 && curves.onsets[0] >= curves.combAnchorThresh * 0.6) {
+    finePhase = 0;
+  }
+
+  const barScores = [0, 0, 0, 0];
+  let idx = 0;
+  for (let t = finePhase; t < curves.clipDuration - 0.02; t += beatSec) {
+    const stepIdx = Math.max(0, Math.min(curves.totalSteps - 1, Math.round(t / curves.hopSec)));
+    let kickPeak = 0;
+    let totalPeak = 0;
+    for (let d = -2; d <= 2; d++) {
+      const kIdx = Math.max(0, Math.min(curves.totalSteps - 1, stepIdx + d));
+      if (curves.lowOnsets[kIdx] > kickPeak) kickPeak = curves.lowOnsets[kIdx];
+      if (curves.onsets[kIdx] > totalPeak) totalPeak = curves.onsets[kIdx];
+    }
+    const midHighExcess = Math.max(0, totalPeak - kickPeak);
+    barScores[idx % 4] += kickPeak * 1.9 - midHighExcess * 0.25;
+    idx++;
+  }
+  let downbeatOffset = 0;
+  for (let k = 1; k < 4; k++) {
+    if (barScores[k] > barScores[downbeatOffset]) {
+      downbeatOffset = k;
+    }
+  }
+
+  return {
+    anchorSec: Number(((finePhase % beatSec + beatSec) % beatSec).toFixed(3)),
+    downbeatOffset,
+  };
+}
+
+export function detectTrackBpmAndBeats(
+  mono: Float32Array,
+  sampleRate: number,
+  trimStart: number,
+  trimEnd: number,
+  sensitivity: number
+): TrackBeatGrid {
+  const curves = computeBeatOnsetCurves(mono, sampleRate, trimStart, trimEnd, sensitivity);
+  if (!curves) {
+    return { bpm: 0, beatSec: 0.5, beats: [] };
+  }
+  const {
+    clipDuration,
+    hopSec,
+    totalSteps,
+    onsets,
+    lowOnsets,
+    attackOnsets,
+    activeOnsetMean,
+    combAnchorThresh,
+  } = curves;
+
+  // Autocorrelation across full double/half-octave range weighting low-end kicks so 8th-note hi-hats don't steal octave
   const minLag = Math.max(16, Math.round(60 / 184 / hopSec));
   const maxLag = Math.min(Math.floor(totalSteps / 2), Math.round(60 / 66 / hopSec));
   const minAcfLag = Math.max(8, Math.floor(minLag / 2));
   const maxAcfLag = Math.min(Math.floor(totalSteps / 2), maxLag * 2);
   const acf = new Float32Array(maxAcfLag + 1);
+  const lowAcf = new Float32Array(maxAcfLag + 1);
   for (let lag = minAcfLag; lag <= maxAcfLag; lag++) {
     let sum = 0;
+    let lowSum = 0;
     const len = totalSteps - lag;
     for (let i = 0; i < len; i++) {
       sum += onsets[i] * onsets[i + lag];
+      lowSum += lowOnsets[i] * lowOnsets[i + lag];
     }
     acf[lag] = len > 0 ? sum / len : 0;
+    lowAcf[lag] = len > 0 ? lowSum / len : 0;
   }
 
   let bestLag = Math.round(0.5 / hopSec);
@@ -1365,12 +1527,14 @@ export function detectTrackBpmAndBeats(
     const candBpm = 60 / (lag * hopSec);
     const halfLag = Math.round(lag / 2);
     const doubleLag = lag * 2;
-    const harmonicSupport =
-      acf[lag] +
-      (doubleLag <= maxAcfLag ? acf[doubleLag] * 0.34 : 0) +
-      (halfLag >= minAcfLag ? acf[halfLag] * 0.20 : 0);
+    const blendedLag = acf[lag] * 0.7 + lowAcf[lag] * 0.3;
+    const blendedDouble =
+      doubleLag <= maxAcfLag ? (acf[doubleLag] * 0.7 + lowAcf[doubleLag] * 0.3) * 0.34 : 0;
+    const blendedHalf =
+      halfLag >= minAcfLag ? (acf[halfLag] * 0.7 + lowAcf[halfLag] * 0.3) * 0.2 : 0;
+    const harmonicSupport = blendedLag + blendedDouble + blendedHalf;
     const tempoPrior =
-      candBpm >= 84 && candBpm <= 148 ? 1.08 : candBpm >= 68 && candBpm <= 176 ? 1.0 : 0.94;
+      candBpm >= 84 && candBpm <= 148 ? 1.09 : candBpm >= 68 && candBpm <= 176 ? 0.99 : 0.92;
     const score = harmonicSupport * tempoPrior;
     if (score > bestScore) {
       bestScore = score;
@@ -1381,9 +1545,9 @@ export function detectTrackBpmAndBeats(
   // Parabolic interpolation around bestLag for sub-frame initial BPM estimate
   let refinedLag = bestLag;
   if (bestLag > minLag && bestLag < maxLag) {
-    const y0 = acf[bestLag - 1];
-    const y1 = acf[bestLag];
-    const y2 = acf[bestLag + 1];
+    const y0 = acf[bestLag - 1] * 0.7 + lowAcf[bestLag - 1] * 0.3;
+    const y1 = acf[bestLag] * 0.7 + lowAcf[bestLag] * 0.3;
+    const y2 = acf[bestLag + 1] * 0.7 + lowAcf[bestLag + 1] * 0.3;
     const denom = 2 * (y0 - 2 * y1 + y2);
     if (Math.abs(denom) > 1e-9) {
       const shift = Math.max(-0.5, Math.min(0.5, (y0 - y2) / denom));
@@ -1392,38 +1556,6 @@ export function detectTrackBpmAndBeats(
   }
 
   const coarseBpm = Math.max(60, Math.min(188, 60 / (refinedLag * hopSec)));
-
-  const scoreCombInterp = (
-    candBeatSec: number,
-    phaseStartSec: number,
-    neighborWeight = 0.28
-  ): number => {
-    let score = 0;
-    let hits = 0;
-    for (let t = phaseStartSec; t < clipDuration; t += candBeatSec) {
-      const fIdx = Math.max(0, Math.min(totalSteps - 1.001, t / hopSec));
-      const i0 = Math.floor(fIdx);
-      const frac = fIdx - i0;
-      const i1 = Math.min(totalSteps - 1, i0 + 1);
-      const oCenter = onsets[i0] * (1 - frac) + onsets[i1] * frac;
-      const lCenter = lowOnsets[i0] * (1 - frac) + lowOnsets[i1] * frac;
-      const aCenter = attackOnsets[i0] * (1 - frac) + attackOnsets[i1] * frac;
-      const centerHit = oCenter * 0.44 + lCenter * 0.30 + aCenter * 0.54;
-      if (neighborWeight > 0) {
-        const iPrev = Math.max(0, i0 - 1);
-        const iNext = Math.min(totalSteps - 1, i0 + 1);
-        const neighborHit = Math.max(
-          onsets[iPrev] * 0.44 + lowOnsets[iPrev] * 0.30 + attackOnsets[iPrev] * 0.54,
-          onsets[iNext] * 0.44 + lowOnsets[iNext] * 0.30 + attackOnsets[iNext] * 0.54
-        );
-        score += Math.max(centerHit, neighborHit * neighborWeight);
-      } else {
-        score += centerHit;
-      }
-      hits++;
-    }
-    return hits > 0 ? score / hits : 0;
-  };
 
   // Pass 1: Full-phase 10ms comb sweep (±2.4 BPM in 0.15 BPM steps) across [0 .. beatSec)
   let lockedBpm = coarseBpm;
@@ -1439,7 +1571,7 @@ export function detectTrackBpmAndBeats(
     const candBeatSec = 60 / candBpm;
     for (let ph = 0; ph < phaseSteps; ph++) {
       const phSec = ph * hopSec;
-      const avgScore = scoreCombInterp(candBeatSec, phSec, 0.28);
+      const avgScore = scoreOnsetComb(curves, candBeatSec, phSec, 0.28);
       if (avgScore > bestCombScore) {
         bestCombScore = avgScore;
         bestPhase = phSec;
@@ -1457,11 +1589,61 @@ export function detectTrackBpmAndBeats(
     const candBeatSec = 60 / candBpm;
     for (let dMs = -14; dMs <= 14; dMs += 2) {
       const phSec = ((ultraCenterPh + dMs * 0.001) % candBeatSec + candBeatSec) % candBeatSec;
-      const avgScore = scoreCombInterp(candBeatSec, phSec, 0.22);
+      const avgScore = scoreOnsetComb(curves, candBeatSec, phSec, 0.22);
       if (avgScore > ultraBestScore) {
         ultraBestScore = avgScore;
         lockedBpm = candBpm;
         bestPhase = phSec;
+      }
+    }
+  }
+
+  // Sub-octave disambiguation: if locked onto >=146 BPM with strong even/odd kick asymmetry, fold to true half-tempo
+  if (lockedBpm >= 146 && lockedBpm * 0.5 >= 72) {
+    const fastBeatSec = 60 / lockedBpm;
+    let evenLow = 0;
+    let oddLow = 0;
+    let beatOrd = 0;
+    for (let t = bestPhase; t < clipDuration - 0.02; t += fastBeatSec) {
+      const sIdx = Math.max(0, Math.min(totalSteps - 1, Math.round(t / hopSec)));
+      let peakLow = 0;
+      for (let d = -2; d <= 2; d++) {
+        const k = Math.max(0, Math.min(totalSteps - 1, sIdx + d));
+        if (lowOnsets[k] > peakLow) peakLow = lowOnsets[k];
+      }
+      if (beatOrd % 2 === 0) evenLow += peakLow;
+      else oddLow += peakLow;
+      beatOrd++;
+    }
+    const maxPar = Math.max(evenLow, oddLow);
+    const minPar = Math.min(evenLow, oddLow);
+    if (beatOrd >= 8 && maxPar > minPar * 1.48) {
+      const halfBpm = lockedBpm * 0.5;
+      const halfBeatSec = 60 / halfBpm;
+      const domPhase = evenLow >= oddLow ? bestPhase : bestPhase + fastBeatSec;
+      const halfScore = scoreOnsetComb(curves, halfBeatSec, domPhase % halfBeatSec, 0.22);
+      const fastScore = scoreOnsetComb(curves, fastBeatSec, bestPhase, 0.22);
+      if (halfScore >= fastScore * 0.92) {
+        lockedBpm = halfBpm;
+        bestPhase = domPhase % halfBeatSec;
+        let refBest = -1;
+        let refBpm = lockedBpm;
+        let refPh = bestPhase;
+        for (let bi = -20; bi <= 20; bi++) {
+          const cb = Math.max(66, Math.min(188, lockedBpm + bi * 0.01));
+          const cbs = 60 / cb;
+          for (let dMs = -10; dMs <= 10; dMs += 2) {
+            const cph = ((bestPhase + dMs * 0.001) % cbs + cbs) % cbs;
+            const sc = scoreOnsetComb(curves, cbs, cph, 0.22);
+            if (sc > refBest) {
+              refBest = sc;
+              refBpm = cb;
+              refPh = cph;
+            }
+          }
+        }
+        lockedBpm = refBpm;
+        bestPhase = refPh;
       }
     }
   }
@@ -1473,8 +1655,8 @@ export function detectTrackBpmAndBeats(
 
   // Explicit off-beat (+0.5 * beatSec) disambiguation using zero-bleed sharp attack energy
   const altHalfPhase = Number(((bestPhase + beatSec * 0.5) % beatSec).toFixed(3));
-  const primarySharpScore = scoreCombInterp(beatSec, bestPhase, 0);
-  const halfBeatSharpScore = scoreCombInterp(beatSec, altHalfPhase, 0);
+  const primarySharpScore = scoreOnsetComb(curves, beatSec, bestPhase, 0);
+  const halfBeatSharpScore = scoreOnsetComb(curves, beatSec, altHalfPhase, 0);
   if (halfBeatSharpScore > primarySharpScore * 1.12) {
     bestPhase = altHalfPhase;
   }
@@ -1482,7 +1664,6 @@ export function detectTrackBpmAndBeats(
   // Dynamic-programming (Ellis-style) beat sequence tracking:
   // Combines exact global phase lattice support during silent/beatless passages with smooth log-ratio
   // tempo tracking so real-world tracks with tempo bends, rubato, or breakdown phase resets stay dead-on the kick.
-  const combAnchorThresh = Math.max(0.015, activeOnsetMean * 0.72);
   if (bestPhase > beatSec * 0.85 && onsets[0] >= combAnchorThresh * 0.6) {
     bestPhase = 0;
   }
@@ -1507,7 +1688,7 @@ export function detectTrackBpmAndBeats(
     const t = s * hopSec;
     const cycles = (t - bestPhase) / beatSec;
     const distSteps = Math.abs(cycles - Math.round(cycles)) * beatStepsExact;
-    const phaseGuide = distSteps < 2.2 ? (1 - distSteps / 2.2) * 0.045 : 0;
+    const phaseGuide = distSteps < 2.2 ? (1 - distSteps / 2.2) * 0.11 : 0;
     const localScore = dpOnset[s] + phaseGuide;
 
     let bestPrev = -1;
@@ -1585,6 +1766,22 @@ export function detectTrackBpmAndBeats(
     }
   }
 
+  // Smooth isolated single-beat syncopation outliers when immediate neighbors sit steadily on 2*beatSec
+  // while leaving sustained >=3-beat rubato or breakdown phase shifts untouched.
+  for (let i = 1; i < beats.length - 1; i++) {
+    const span = beats[i + 1] - beats[i - 1];
+    if (Math.abs(span - beatSec * 2) > 0.024) continue;
+    const mid = (beats[i - 1] + beats[i + 1]) * 0.5;
+    if (Math.abs(beats[i] - mid) <= 0.026) continue;
+    const midIdx = Math.max(0, Math.min(totalSteps - 1, Math.round(mid / hopSec)));
+    const curIdx = Math.max(0, Math.min(totalSteps - 1, Math.round(beats[i] / hopSec)));
+    const lowAtMid = lowOnsets[midIdx];
+    const lowAtCur = lowOnsets[curIdx];
+    if (lowAtMid * 1.25 >= lowAtCur) {
+      beats[i] = Number(mid.toFixed(3));
+    }
+  }
+
   // Score modulo-4 bar phase prioritizing sub-bass kick attacks over mid/high beat-2/4 snares
   const barScores = [0, 0, 0, 0];
   for (let i = 0; i < beats.length; i++) {
@@ -1621,11 +1818,17 @@ export interface BeatGridCalibrationOptions {
   manualBpm?: number;
   offsetSec?: number;
   downbeatShift?: number;
+  monoData?: Float32Array;
+  sampleRate?: number;
+  trimStart?: number;
+  sensitivity?: number;
 }
 
 /**
  * Applies user beat-grid calibration (Strict BPM lattice, Manual BPM, phase offset ms,
  * and Beat-1 downbeat rotation) on top of an extracted raw TrackBeatGrid without losing bar-1 tracking.
+ * When `mode === 'custom_bpm'` and audio PCM (`monoData`) is supplied, phase & Bar Beat 1 are
+ * re-locked directly onto true kick transients at the custom BPM.
  */
 export function resolveCalibratedBeatGrid(
   rawGrid: TrackBeatGrid,
@@ -1663,7 +1866,7 @@ export function resolveCalibratedBeatGrid(
   }
 
   const beatSec = Number((60 / effectiveBpm).toFixed(5));
-  const baseDownbeat = (((rawGrid.downbeatOffset ?? 0) % 4) + 4) % 4;
+  let baseDownbeat = (((rawGrid.downbeatOffset ?? 0) % 4) + 4) % 4;
 
   if (mode === 'auto' && Math.abs(offsetSec) < 0.0005 && downbeatShift === 0) {
     return {
@@ -1706,13 +1909,34 @@ export function resolveCalibratedBeatGrid(
       }
     }
   } else {
-    // Drift-free equidistant lattice locked to primary anchor phase + user offset
-    const rawAnchor =
+    // Drift-free equidistant lattice locked to primary anchor phase (re-detected for custom_bpm if audio is available) + user offset
+    let rawAnchor =
       rawGrid.anchorSec !== undefined
         ? rawGrid.anchorSec
         : rawGrid.beats.length > 0
           ? rawGrid.beats[0]
           : 0;
+    if (
+      hasCustomBpm &&
+      options.monoData &&
+      options.monoData.length > 0 &&
+      options.sampleRate &&
+      options.sampleRate > 0
+    ) {
+      const trimBase = options.trimStart ?? 0;
+      const relocked = detectPhaseAndDownbeatAtBpm(
+        options.monoData,
+        options.sampleRate,
+        trimBase,
+        trimBase + clipDuration,
+        effectiveBpm,
+        options.sensitivity ?? 1.0
+      );
+      if (relocked) {
+        rawAnchor = relocked.anchorSec;
+        baseDownbeat = relocked.downbeatOffset;
+      }
+    }
     const baseAnchor = ((rawAnchor % beatSec) + beatSec) % beatSec;
     const minK = Math.ceil((0.0205 - baseAnchor - offsetSec) / beatSec);
     const maxK = Math.floor((clipDuration - 0.0205 - baseAnchor - offsetSec) / beatSec);
@@ -1791,13 +2015,15 @@ export function alignBeatGridToTime(
   clipDuration: number,
   targetLocalSec: number,
   mode: BeatGridMode,
-  manualBpm?: number
+  manualBpm?: number,
+  calibrationAudio?: Pick<BeatGridCalibrationOptions, 'monoData' | 'sampleRate' | 'trimStart' | 'sensitivity'>
 ): { offsetSec: number; downbeatShift: 0 | 1 | 2 | 3 } {
   const unshifted = resolveCalibratedBeatGrid(rawGrid, clipDuration, {
     mode,
     manualBpm,
     offsetSec: 0,
     downbeatShift: 0,
+    ...calibrationAudio,
   });
   const beatSec =
     unshifted.beatSec > 0.2 && unshifted.beatSec < 1.5 ? unshifted.beatSec : 0.5;
@@ -1828,6 +2054,7 @@ export function alignBeatGridToTime(
     manualBpm,
     offsetSec,
     downbeatShift: 0,
+    ...calibrationAudio,
   });
   if (shifted.beats.length === 0) {
     return { offsetSec, downbeatShift: 0 };
@@ -1904,6 +2131,7 @@ export function computeAutoBeatAlignedClips(
 ): BeatAlignedClipPlan[] {
   if (clipCount <= 0 || clipDuration < 0.4) return [];
   const beatSec = beatGrid.beatSec > 0.2 && beatGrid.beatSec < 1.5 ? beatGrid.beatSec : 0.5;
+  const beatSubdiv = beatSec < 0.385 ? 2 : 1;
   const syncMode: SyncAnalysisMode = options?.syncAnalysisMode ?? 'energy_arrangement';
   const dynamics = Math.max(0, Math.min(1, options?.arrangementDynamics ?? 0.7));
   const rhythmicTransitions: SlideTransitionType[] = [
@@ -1923,7 +2151,7 @@ export function computeAutoBeatAlignedClips(
     vocalProm = 0.35
   ): BeatAlignedClipPlan => {
     let tr: SlideTransitionType;
-    if (syncMode === 'grid_only' || mode !== 'fit_track') {
+    if (syncMode === 'grid_only') {
       tr = rhythmicTransitions[idx % rhythmicTransitions.length];
     } else if (impact >= 0.7 || section === 'drop') {
       tr = idx % 4 === 2 && dur >= 1.1 ? 'zoom_cross' : 'cut';
@@ -1944,15 +2172,15 @@ export function computeAutoBeatAlignedClips(
       tr === 'cut'
         ? 0
         : tr === 'zoom_cross'
-          ? Number(Math.max(0.11, Math.min(0.18, beatSec * 0.32, dur * 0.22)).toFixed(3))
+          ? Number(Math.max(0.11, Math.min(0.18, beatSec * beatSubdiv * 0.32, dur * 0.22)).toFixed(3))
           : isDissolve
             ? Number(
                 Math.max(
                   0.16,
-                  Math.min(isCalm ? 0.58 : 0.38, beatSec * (isCalm ? 0.95 : 0.65), dur * 0.28)
+                  Math.min(isCalm ? 0.58 : 0.38, beatSec * beatSubdiv * (isCalm ? 0.95 : 0.65), dur * 0.28)
                 ).toFixed(3)
               )
-            : Number(Math.max(0.09, Math.min(0.14, beatSec * 0.26, dur * 0.22)).toFixed(3));
+            : Number(Math.max(0.09, Math.min(0.14, beatSec * beatSubdiv * 0.26, dur * 0.22)).toFixed(3));
 
     // Keep ultra-short beat punches static to prevent bounce; scale gentle push-in with cutImpact
     const scaleSpan =
@@ -1979,29 +2207,62 @@ export function computeAutoBeatAlignedClips(
     .sort((a, b) => a - b);
 
   if (mode !== 'fit_track') {
-    const beatMult =
+    const baseBeatMult =
       mode === 'beats_1' ? 1 : mode === 'beats_2' ? 2 : mode === 'beats_8' ? 8 : 4;
+    const beatMult = baseBeatMult * beatSubdiv;
     const detectedGrid =
       manualRel.length >= 2
         ? [0, ...manualRel]
         : beatGrid.beats.length >= 2
           ? [0, ...beatGrid.beats.filter((b) => b > 0.04 && b < clipDuration - 0.1)]
           : null;
+    const structureGrid =
+      detectedGrid ??
+      Array.from(
+        { length: Math.max(2, Math.floor(clipDuration / beatSec) + 1) },
+        (_, i) => Number((i * beatSec).toFixed(3))
+      );
+    const fixedStructure =
+      syncMode === 'energy_arrangement'
+        ? analyzeMusicalStructure(
+            structureGrid,
+            trimStart,
+            clipDuration,
+            monoData,
+            sampleRate,
+            beatGrid.downbeatOffset ?? 0
+          )
+        : null;
     const plans: BeatAlignedClipPlan[] = [];
     let cursor = 0;
     let gridIdx = 0;
     for (let i = 0; i < clipCount; i++) {
       const remaining = Number((clipDuration - cursor).toFixed(3));
       if (remaining < 0.4) break;
+      const startBeatIdx = Math.min(structureGrid.length - 1, gridIdx);
       let targetEnd: number;
       if (detectedGrid && gridIdx + beatMult < detectedGrid.length) {
         gridIdx += beatMult;
         targetEnd = Math.min(clipDuration, detectedGrid[gridIdx]);
       } else {
+        gridIdx = Math.min(structureGrid.length - 1, gridIdx + beatMult);
         targetEnd = Math.min(clipDuration, cursor + Math.max(0.5, Math.min(30, beatSec * beatMult)));
       }
+      const endBeatIdx = Math.min(structureGrid.length - 1, gridIdx);
       const d = Number(Math.max(0.4, Math.min(30, targetEnd - cursor)).toFixed(3));
-      plans.push(makeMotionAndTrans(i, Math.min(d, remaining), mode === 'beats_1' ? 0.8 : 0.5));
+      const sec = fixedStructure?.beatSections[startBeatIdx] ?? 'verse';
+      const endStrength =
+        fixedStructure?.beatStrength?.[endBeatIdx] ??
+        fixedStructure?.onsetAccent[endBeatIdx] ??
+        (mode === 'beats_1' ? 0.8 : 0.5);
+      const endNovelty = fixedStructure?.structuralNovelty?.[endBeatIdx] ?? 0.3;
+      const impact = fixedStructure
+        ? Math.max(endStrength, endNovelty * 0.85)
+        : mode === 'beats_1'
+          ? 0.8
+          : 0.5;
+      const vocalProm = fixedStructure?.vocalPresence?.[startBeatIdx] ?? 0.35;
+      plans.push(makeMotionAndTrans(i, Math.min(d, remaining), impact, sec, vocalProm));
       cursor = Number((cursor + Math.min(d, remaining)).toFixed(3));
     }
     return plans;
@@ -3928,7 +4189,8 @@ export function generateAutoClipPlan(
     beatGrid.beatSec > 0.2 && beatGrid.beatSec < 1.5 ? beatGrid.beatSec : 0.5;
   const startOffsetSec = Math.max(0, Number((options.startOffsetSec ?? 0).toFixed(3)));
 
-  // Prepare media pool up-front so Stage 1 & Stage 2 share exact knowledge of mixed photo + video assets
+  // Prepare media pool up-front so Stage 1 & Stage 2 share exact knowledge of mixed photo + video assets.
+  // Key solely on physical file identity so duplicate bin entries with differing trim bounds still share one non-overlapping timeline pool.
   const getAssetContentKey = (b: MediaBinItem): string => {
     const cleanName = (b.fileName || '').trim().toLowerCase();
     const sizeKey = b.fileSize !== undefined && b.fileSize > 0 ? `:${b.fileSize}` : '';
@@ -3936,12 +4198,8 @@ export function generateAutoClipPlan(
       return cleanName ? `img:${cleanName}:${b.width}x${b.height}${sizeKey}` : `url:${b.url}`;
     }
     const durKey = Math.round((b.videoDuration ?? b.defaultDurationSec ?? 0) * 10);
-    const sKey =
-      b.defaultSourceStartSec !== undefined ? Number(b.defaultSourceStartSec.toFixed(1)) : '';
-    const eKey =
-      b.defaultSourceEndSec !== undefined ? Number(b.defaultSourceEndSec.toFixed(1)) : '';
     return cleanName
-      ? `vid:${cleanName}:${durKey}:${b.width}x${b.height}${sizeKey}:${sKey}:${eKey}`
+      ? `vid:${cleanName}:${durKey}:${b.width}x${b.height}${sizeKey}`
       : `url:${b.url}`;
   };
 
@@ -3963,6 +4221,7 @@ export function generateAutoClipPlan(
   type PoolAsset = PoolImage | PoolVideo;
 
   const freeRangesByKey = new Map<string, Array<[number, number]>>();
+  const canonicalSpanByKey = new Map<string, [number, number]>();
   const usedImageKeys = new Set<string>();
   const seqCursorByKey = new Map<string, number>();
   const usedSlicesByKey = new Map<string, Array<[number, number]>>();
@@ -4023,6 +4282,21 @@ export function generateAutoClipPlan(
     return best;
   };
 
+  const mergeRangeIntervals = (raw: Array<[number, number]>): Array<[number, number]> => {
+    if (raw.length <= 1) return raw.map(([a, b]) => [a, b] as [number, number]);
+    const sorted = [...raw].sort((a, b) => a[0] - b[0]);
+    const out: Array<[number, number]> = [[sorted[0][0], sorted[0][1]]];
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = out[out.length - 1];
+      if (sorted[i][0] <= prev[1] + 0.05) {
+        prev[1] = Math.max(prev[1], sorted[i][1]);
+      } else {
+        out.push([sorted[i][0], sorted[i][1]]);
+      }
+    }
+    return out;
+  };
+
   const minSliceKeep = 0.32;
   const slicePad = strictSingleUse ? 0.03 : 0.08;
   const secondaryEdgeRangesByKey = new Map<string, Array<[number, number]>>();
@@ -4044,12 +4318,14 @@ export function generateAutoClipPlan(
   const initPoolAndRanges = (respectExclusions: boolean): PoolAsset[] => {
     activeRespectExclusions = respectExclusions;
     freeRangesByKey.clear();
+    canonicalSpanByKey.clear();
     secondaryEdgeRangesByKey.clear();
     secondaryEdgesUnlocked = false;
     usedImageKeys.clear();
     if (respectExclusions) {
       for (const k of excludedImgKeys) usedImageKeys.add(k);
     }
+    const baseIntervalsByKey = new Map<string, Array<[number, number]>>();
     const assets: PoolAsset[] = [];
     for (const b of binItems) {
       const cKey = getAssetContentKey(b);
@@ -4061,44 +4337,56 @@ export function generateAutoClipPlan(
         const effEdge = getTaperedEdgeSec(b);
         const safe = resolveSafeVideoSourceRange(b, effEdge);
         const rate = Math.max(0.25, Math.min(4, b.defaultPlaybackRate ?? 1.0));
-        if (!freeRangesByKey.has(cKey)) {
-          const baseRange: [number, number] = [safe.sourceStartSec, safe.sourceEndSec];
-          const excluded = respectExclusions ? excludedRangesByKey.get(cKey) ?? [] : [];
-          const ranges =
-            excluded.length > 0
-              ? subtractUsedIntervals(baseRange, excluded, minSliceKeep)
-              : baseRange[1] - baseRange[0] >= 0.25
-                ? [baseRange]
-                : [];
-          freeRangesByKey.set(cKey, ranges);
-          seqCursorByKey.set(cKey, ranges.length > 0 ? ranges[0][0] : safe.sourceStartSec);
+        const baseRange: [number, number] = [safe.sourceStartSec, safe.sourceEndSec];
+        const excluded = respectExclusions ? excludedRangesByKey.get(cKey) ?? [] : [];
+        const entryRanges =
+          excluded.length > 0
+            ? subtractUsedIntervals(baseRange, excluded, minSliceKeep)
+            : baseRange[1] - baseRange[0] >= 0.25
+              ? [baseRange]
+              : [];
+        if (entryRanges.length > 0) {
+          const acc = baseIntervalsByKey.get(cKey) ?? [];
+          acc.push(...entryRanges);
+          baseIntervalsByKey.set(cKey, mergeRangeIntervals(acc));
+          const merged = baseIntervalsByKey.get(cKey)!;
+          freeRangesByKey.set(cKey, merged);
+          canonicalSpanByKey.set(cKey, [merged[0][0], merged[merged.length - 1][1]]);
+          if (!seqCursorByKey.has(cKey)) {
+            seqCursorByKey.set(cKey, merged[0][0]);
+          }
+        } else if (!freeRangesByKey.has(cKey)) {
+          freeRangesByKey.set(cKey, []);
+          canonicalSpanByKey.set(cKey, [safe.sourceStartSec, safe.sourceEndSec]);
+          seqCursorByKey.set(cKey, safe.sourceStartSec);
+        }
 
-          // Preserve trimmed outer edges as secondary non-overlapping slices to unlock if primary interior slices run out
-          if (
-            b.defaultSourceStartSec === undefined &&
-            b.defaultSourceEndSec === undefined &&
-            effEdge > 0
-          ) {
-            const outer: Array<[number, number]> = [];
-            const leftOuterEnd = Number((safe.sourceStartSec - slicePad).toFixed(2));
-            if (leftOuterEnd >= 0.45) outer.push([0, leftOuterEnd]);
-            const rightOuterStart = Number((safe.sourceEndSec + slicePad).toFixed(2));
-            if (safe.rawDurationSec - rightOuterStart >= 0.45) {
-              outer.push([rightOuterStart, Number(safe.rawDurationSec.toFixed(2))]);
-            }
-            const cleanOuter: Array<[number, number]> = [];
-            for (const oRange of outer) {
-              const filtered =
-                excluded.length > 0
-                  ? subtractUsedIntervals(oRange, excluded, minSliceKeep)
-                  : [oRange];
-              cleanOuter.push(...filtered);
-            }
-            if (cleanOuter.length > 0) {
-              secondaryEdgeRangesByKey.set(cKey, cleanOuter);
-            }
+        // Preserve trimmed outer edges as secondary non-overlapping slices across entries sharing physical file
+        if (
+          b.defaultSourceStartSec === undefined &&
+          b.defaultSourceEndSec === undefined &&
+          effEdge > 0
+        ) {
+          const outer: Array<[number, number]> = [];
+          const leftOuterEnd = Number((safe.sourceStartSec - slicePad).toFixed(2));
+          if (leftOuterEnd >= 0.45) outer.push([0, leftOuterEnd]);
+          const rightOuterStart = Number((safe.sourceEndSec + slicePad).toFixed(2));
+          if (safe.rawDurationSec - rightOuterStart >= 0.45) {
+            outer.push([rightOuterStart, Number(safe.rawDurationSec.toFixed(2))]);
+          }
+          const cleanOuter: Array<[number, number]> = secondaryEdgeRangesByKey.get(cKey) ?? [];
+          for (const oRange of outer) {
+            const filtered =
+              excluded.length > 0
+                ? subtractUsedIntervals(oRange, excluded, minSliceKeep)
+                : [oRange];
+            cleanOuter.push(...filtered);
+          }
+          if (cleanOuter.length > 0) {
+            secondaryEdgeRangesByKey.set(cKey, mergeRangeIntervals(cleanOuter));
           }
         }
+
         const availRanges = freeRangesByKey.get(cKey) ?? [];
         const hasOuterBackup = (secondaryEdgeRangesByKey.get(cKey) ?? []).length > 0;
         if (availRanges.length > 0 || hasOuterBackup) {
@@ -4268,11 +4556,18 @@ export function generateAutoClipPlan(
     baseBeats = merged;
     barAnchorIdx = manualRel[0] > startOffsetSec + 0.05 ? 1 : 0;
   } else if (detectedFiltered.length >= 1) {
-    baseBeats = [startOffsetSec, ...detectedFiltered];
     const gridDownbeat = beatGrid.downbeatOffset ?? 0;
+    const isNearZeroPickup =
+      detectedFiltered.length >= 2 &&
+      detectedFiltered[0] - startOffsetSec <= Math.min(0.24, beatSec * 0.48);
+    baseBeats = isNearZeroPickup
+      ? [startOffsetSec, ...detectedFiltered.slice(1)]
+      : [startOffsetSec, ...detectedFiltered];
     if (filteredIdx >= 0) {
       const offsetInFiltered = ((gridDownbeat - filteredIdx) % barBeats + barBeats) % barBeats;
-      barAnchorIdx = (detectedFiltered[0] > startOffsetSec + 0.05 ? 1 : 0) + offsetInFiltered;
+      barAnchorIdx = isNearZeroPickup
+        ? offsetInFiltered
+        : (detectedFiltered[0] > startOffsetSec + 0.05 ? 1 : 0) + offsetInFiltered;
     }
   } else {
     baseBeats = [startOffsetSec];
@@ -4393,23 +4688,43 @@ export function generateAutoClipPlan(
     const photoMajorityBin =
       richPhotoBin && uniqueImageKeysCount >= Math.max(6, Math.round(uniqueVideoContentKeysCount * 1.4));
 
+    const trackProgressFrac = Math.max(
+      0,
+      Math.min(1, (beatTimes[bIdx] - startOffsetSec) / Math.max(1, totalSpanSec))
+    );
     const maxConsecutivePunchesHere =
       section === 'drop' && rawEnergy >= 0.65 && beatTimes[bIdx] > startOffsetSec + 2 ? 2 : 1;
+    // Budget short photo punches progressively across the whole song so drops don't burn all photos early
+    const maxStage1PunchesSoFar =
+      uniqueImageKeysCount <= 4
+        ? uniqueImageKeysCount
+        : Math.max(
+            3,
+            Math.floor(uniqueImageKeysCount * (0.22 + 0.65 * trackProgressFrac))
+          );
     const withinPhotoPunchBudget =
-      !strictSingleUse ||
-      shortPhotoPunchSlotsCreated < uniqueImageKeysCount;
+      !strictSingleUse || shortPhotoPunchSlotsCreated < maxStage1PunchesSoFar;
     const cadenceAllowsPunch =
       uniqueImageKeysCount <= 6
         ? prevStep1 >= halfBarBeats * 2 || (stage1SlotOrd % 2 === 1 && prevStep2 >= halfBarBeats * 2)
         : section === 'drop' && rawEnergy >= 0.65
-          ? stage1SlotOrd % 2 === 1 || prevStep1 >= barBeats
+          ? stage1SlotOrd % 3 === 1 || (stage1SlotOrd % 2 === 1 && prevStep1 >= barBeats)
           : stage1SlotOrd % 3 === 1 && prevStep1 >= barBeats;
+    const calmSectionSuppressesTinyPunch =
+      hasRealAudioSignals &&
+      uniqueVideoContentKeysCount >= 3 &&
+      uniqueImageKeysCount > 4 &&
+      (section === 'intro' ||
+        section === 'outro' ||
+        section === 'beatless' ||
+        (section === 'verse' && rawEnergy < 0.46));
 
     const allowShortPhotoPunch =
       allowFastPhotoPunchesInStage1 &&
       hasMixedPool &&
       shouldShuffle &&
       section !== 'beatless' &&
+      !calmSectionSuppressesTinyPunch &&
       mediaPriority !== 'video_first' &&
       (rhythm === 'auto' || rhythm === 'beats_4') &&
       maxClipBound >= musicalBeatSec * 1.8 &&
@@ -4455,9 +4770,9 @@ export function generateAutoClipPlan(
       preferredOrder = beatSec < 0.44 ? [2, 1] : [1, 2];
     } else if (rhythm === 'beats_2') {
       if (editorialProfile === 'viral_hook' && bIdx < 6) {
-        preferredOrder = [2, 1, 3];
+        preferredOrder = scaleSteps([2, 1, 3]);
       } else {
-        preferredOrder = beatSec < 0.48 ? [2, 4, 3, 1] : [2, 4, 1, 3];
+        preferredOrder = scaleSteps(beatSec < 0.48 ? [2, 4, 3, 1] : [2, 4, 1, 3]);
       }
     } else if (effectiveRhythm === 'beats_4') {
       if (allowShortPhotoPunch) {
@@ -4772,6 +5087,15 @@ export function generateAutoClipPlan(
         if (stepLen === prevStep1 && stepLen === prevStep2 && stepLen === prevStep3) {
           return 1.65;
         }
+        // Prevent hypnotic A -> B -> A -> B two-length alternating lockstep (e.g. 3.27s <-> 1.09s)
+        if (
+          candidates.length >= 2 &&
+          stepLen !== prevStep1 &&
+          stepLen === prevStep2 &&
+          prevStep1 === prevStep3
+        ) {
+          return hasCustomBarMode ? 0.52 : 0.98;
+        }
         if (stepLen === prevStep1 && stepLen === prevStep2) {
           return hasCustomBarMode ? 0.36 : 0.78;
         }
@@ -4840,10 +5164,12 @@ export function generateAutoClipPlan(
           )
         : Number(startOffsetSec.toFixed(3));
     if (cursorSec >= targetLimit - 0.45) break;
+    const tailMergeAnchorSec =
+      rhythm === 'beats_1' || rhythm === 'beats_2' ? beatSec : musicalBeatSec;
     if (
       fillToTargetEnd &&
       workingSlots.length > 0 &&
-      targetLimit - cursorSec < Math.min(minClipBound * 0.75, Math.max(0.85, beatSec * 1.75)) &&
+      targetLimit - cursorSec < Math.min(minClipBound * 0.75, Math.max(0.98, tailMergeAnchorSec * 1.85)) &&
       workingSlots[workingSlots.length - 1].dur + (targetLimit - cursorSec) <= hardMaxDur + 1.5
     ) {
       const prev = workingSlots[workingSlots.length - 1];
@@ -4977,8 +5303,10 @@ export function generateAutoClipPlan(
         const tailEnd = Number((tail.startSec + tail.dur).toFixed(3));
         if (tailEnd >= targetLimit - 0.02) break;
         const rem = Number((targetLimit - tailEnd).toFixed(3));
+        const tailMergeCap =
+          rhythm === 'beats_1' || rhythm === 'beats_2' ? beatSec * 3.5 : musicalBeatSec * 2.1;
         if (
-          rem <= Math.min(beatSec * 3.5, Math.max(1.2, minClipBound * 0.9)) &&
+          rem <= Math.min(tailMergeCap, Math.max(1.2, minClipBound * 0.9)) &&
           tail.dur + rem <= hardMaxDur + 1.5
         ) {
           tail.dur = Number((targetLimit - tail.startSec).toFixed(3));
@@ -5103,18 +5431,35 @@ export function generateAutoClipPlan(
     const ranges = freeRangesByKey.get(entry.contentKey) ?? [];
     if (sequentialCursor) {
       const cursor = seqCursorByKey.get(entry.contentKey) ?? entry.initStart;
-      return ranges.some(([rs, re]) => re - Math.max(rs, cursor) >= mediaNeed - 0.01);
+      return ranges.some(([rs, re]) => {
+        const lo = Math.max(rs, cursor, entry.initStart);
+        const hi = Math.min(re, entry.initEnd);
+        return hi - lo >= mediaNeed - 0.01;
+      });
     }
-    return ranges.some(([rs, re]) => re - rs >= mediaNeed - 0.01);
+    return ranges.some(([rs, re]) => {
+      const lo = Math.max(rs, entry.initStart);
+      const hi = Math.min(re, entry.initEnd);
+      return hi - lo >= mediaNeed - 0.01;
+    });
   };
 
-  const hasAnyUnusedFootage = (minVideoSpan = splitFloor): boolean => {
+  const hasAnyUnusedFootage = (minVideoSpan = splitFloor, excludeContentKey?: string | null): boolean => {
     for (const entry of pool) {
+      if (excludeContentKey && entry.contentKey === excludeContentKey) continue;
       if (entry.kind === 'image') {
         if (!usedImageKeys.has(entry.contentKey)) return true;
       } else {
         const ranges = freeRangesByKey.get(entry.contentKey) ?? [];
-        if (ranges.some(([rs, re]) => re - rs >= minVideoSpan)) return true;
+        if (
+          ranges.some(([rs, re]) => {
+            const lo = Math.max(rs, entry.initStart);
+            const hi = Math.min(re, entry.initEnd);
+            return hi - lo >= minVideoSpan;
+          })
+        ) {
+          return true;
+        }
       }
     }
     return false;
@@ -5130,6 +5475,7 @@ export function generateAutoClipPlan(
       v.initStart = 0;
       v.initEnd = v.vDur;
       v.usableSpan = v.vDur;
+      canonicalSpanByKey.set(v.contentKey, [0, v.vDur]);
       const used = usedSlicesByKey.get(v.contentKey) ?? [];
       const excluded = activeRespectExclusions ? excludedRangesByKey.get(v.contentKey) ?? [] : [];
       const blocked: Array<[number, number]> = [
@@ -5213,7 +5559,12 @@ export function generateAutoClipPlan(
     }
 
     const mediaNeed = dur * entry.rate;
-    const ranges = freeRangesByKey.get(entry.contentKey) ?? [];
+    const rawRanges = freeRangesByKey.get(entry.contentKey) ?? [];
+    const clippedRanges: Array<[number, number]> = rawRanges
+      .map(([rs, re]): [number, number] => [Math.max(rs, entry.initStart), Math.min(re, entry.initEnd)])
+      .filter(([rs, re]) => re - rs >= 0.25);
+    const ranges = clippedRanges.length > 0 ? clippedRanges : rawRanges;
+    const canonicalSpan = canonicalSpanByKey.get(entry.contentKey) ?? [entry.initStart, entry.initEnd];
     let srcStart = entry.initStart;
     let srcEnd =
       entry.initStart + Math.min(mediaNeed, Math.max(0.25, entry.initEnd - entry.initStart));
@@ -5241,7 +5592,7 @@ export function generateAutoClipPlan(
         priorSoft && priorSoft.length > 0
           ? subtractUsedIntervals(ranges[0] ? [entry.initStart, entry.initEnd] : [0, 0], [
               ...(usedSlicesByKey.get(entry.contentKey) ?? []).map(
-                ([us, ue]): [number, number] => [Math.max(entry.initStart, us - slicePad), ue + slicePad]
+                ([us, ue]): [number, number] => [Math.max(canonicalSpan[0], us - slicePad), ue + slicePad]
               ),
               ...(excludedRangesByKey.get(entry.contentKey) ?? []),
               ...priorSoft,
@@ -5317,18 +5668,18 @@ export function generateAutoClipPlan(
     }
 
     const updated = subtractUsedIntervals(
-      [entry.initStart, entry.initEnd],
+      canonicalSpan,
       [
         ...(usedSlicesByKey.get(entry.contentKey) ?? []).map(
-          ([us, ue]): [number, number] => [Math.max(entry.initStart, us - slicePad), ue + slicePad]
+          ([us, ue]): [number, number] => [Math.max(canonicalSpan[0], us - slicePad), ue + slicePad]
         ),
-        [Math.max(entry.initStart, srcStart - slicePad), srcEnd + slicePad],
+        [Math.max(canonicalSpan[0], srcStart - slicePad), srcEnd + slicePad],
         ...(excludedRangesByKey.get(entry.contentKey) ?? []),
       ],
       minSliceKeep
     );
     freeRangesByKey.set(entry.contentKey, updated);
-    recordUsedSlice(entry.contentKey, srcStart, srcEnd, slotOrderIdx, entry.initStart, entry.initEnd);
+    recordUsedSlice(entry.contentKey, srcStart, srcEnd, slotOrderIdx, canonicalSpan[0], canonicalSpan[1]);
 
     return { sourceStartSec: srcStart, rate: entry.rate };
   };
@@ -5973,6 +6324,10 @@ export function generateAutoClipPlan(
       isFallbackPass?: boolean;
       reserveShortForPhotos?: boolean;
       avgNeededPerPhoto?: number;
+      tailConsecPhotos?: number;
+      holdBackPhotosForTail?: boolean;
+      lastWasVideo?: boolean;
+      activeVideoKeysCount?: number;
     } = {}
   ): PoolAsset[] => {
     if (!hasMixedPool || list.length === 0) return list;
@@ -5999,6 +6354,17 @@ export function generateAutoClipPlan(
           : isShortBeatSlot(slot));
 
     if (preferPhotoHere) {
+      if (strictSingleUse && mediaPriority !== 'photo_beats') {
+        const streakLimit = rhythm === 'beats_1' ? 2 : 3;
+        const needVideoBreak =
+          (ctx.tailConsecPhotos ?? 0) >= streakLimit ||
+          (ctx.holdBackPhotosForTail &&
+            (!ctx.lastWasVideo || (ctx.activeVideoKeysCount ?? 0) >= 2));
+        if (needVideoBreak) {
+          const breakVideos = activeList.filter((e) => e.kind === 'video');
+          if (breakVideos.length > 0) return breakVideos;
+        }
+      }
       const photos = activeList.filter((e) => e.kind === 'image');
       if (photos.length > 0) return photos;
       if (ctx.reserveShortForPhotos) return [];
@@ -6012,10 +6378,12 @@ export function generateAutoClipPlan(
     const nonAdjImages = activeList.filter((e) => e.kind === 'image');
     const uniqueVideoKeys = new Set(poolVideos.map((v) => v.contentKey)).size;
     if (
-      ctx.isFallbackPass &&
       avoidAdjacentRepeat &&
       nonAdjImages.length > 0 &&
-      (uniqueVideoKeys <= 1 ||
+      mediaPriority !== 'video_first' &&
+      (strictSingleUse ||
+        ctx.isFallbackPass ||
+        uniqueVideoKeys <= 1 ||
         !isAutoRhythmPool ||
         !list.some(
           (v) =>
@@ -6111,13 +6479,23 @@ export function generateAutoClipPlan(
     // Chronological 100% single-use pass: every photo & non-overlapping video slice is used at most once,
     // never leaving empty timeline gaps before placed clips and never running Pass B exhaustion repeats.
     const placements: AutoBeatSlicePlacement[] = [];
+    const carvedPunchLeftSlots = new WeakSet<MusicalSlot>();
     let sIdx = 0;
     let lastKey: string | null = null;
     let last2Key: string | null = null;
     let last3Key: string | null = null;
+    let lastKind: 'image' | 'video' | null = null;
+    let tailConsecPhotos = 0;
+    let tailConsecShort = 0;
     let splitGuard = 0;
     const maxStrictSplits = Math.max(1200, workingSlots.length * 4);
-    const fineSplitFloor = Math.max(0.32, Math.min(splitFloor, beatSec * 0.85));
+    const fineSplitFloor =
+      rhythm === 'beats_1' || rhythm === 'beats_2'
+        ? Math.max(0.45, Math.min(splitFloor, musicalBeatSec * 0.95))
+        : minClipBound >= 1.5
+          ? Math.max(0.95, musicalBeatSec * 1.85)
+          : Math.max(0.42, Math.min(splitFloor, musicalBeatSec * 0.95));
+    const uniqueKeyCount = new Set(pool.map((e) => e.contentKey)).size;
 
     const getUnusedRemainingSec = (entry: PoolAsset): number => {
       if (entry.kind === 'image') return usedImageKeys.has(entry.contentKey) ? 0 : 1.5;
@@ -6132,11 +6510,15 @@ export function generateAutoClipPlan(
       const neverUsed = candidates.filter((e) => (usageCountByKey.get(e.contentKey) ?? 0) === 0);
       const base = neverUsed.length > 0 ? neverUsed : candidates;
       if (strictSingleUse && neverUsed.length === 0 && base.length > 1) {
-        // Load-balance remaining unused span so multiple source videos drain evenly without bunching one file at the end
-        const sortedByRem = [...base].sort(
-          (a, b) => getUnusedRemainingSec(b) - getUnusedRemainingSec(a)
-        );
-        const topPool = sortedByRem.slice(0, Math.max(2, Math.ceil(sortedByRem.length * 0.65)));
+        // Balance remaining unused span with slot distance so one long video never clumps at the end
+        const sortedByRem = [...base].sort((a, b) => {
+          const distA = Math.min(8, getMinSlotDist(a.contentKey, placements.length));
+          const distB = Math.min(8, getMinSlotDist(b.contentKey, placements.length));
+          const scoreB = getUnusedRemainingSec(b) * 0.55 + distB * 2.2;
+          const scoreA = getUnusedRemainingSec(a) * 0.55 + distA * 2.2;
+          return scoreB - scoreA;
+        });
+        const topPool = sortedByRem.slice(0, Math.max(2, Math.ceil(sortedByRem.length * 0.68)));
         return pickShuffledAsset(
           topPool,
           slot,
@@ -6162,16 +6544,25 @@ export function generateAutoClipPlan(
       );
     };
 
+    const getUnusedPhotoStats = (): { remImg: number; totalImg: number } => {
+      const uniqueImgs = new Set(poolImages.map((img) => img.contentKey));
+      let remImg = 0;
+      for (const k of uniqueImgs) {
+        if (!usedImageKeys.has(k)) remImg++;
+      }
+      return { remImg, totalImg: Math.max(1, uniqueImgs.size) };
+    };
+
     const getAvgNeededPerPhoto = (slotStartSec: number): number => {
       if (!strictSingleUse) return 0;
       const remTimelineSec = Math.max(0, targetLimit - slotStartSec);
-      let remImg = 0;
-      for (const img of poolImages) {
-        if (!usedImageKeys.has(img.contentKey)) remImg++;
-      }
+      const { remImg } = getUnusedPhotoStats();
       if (remImg === 0) return 0;
+      const seenKeys = new Set<string>();
       let remVid = 0;
       for (const v of poolVideos) {
+        if (seenKeys.has(v.contentKey)) continue;
+        seenKeys.add(v.contentKey);
         const prim = freeRangesByKey.get(v.contentKey) ?? [];
         for (const [a, b] of prim) remVid += Math.max(0, b - a) / v.rate;
         if (!secondaryEdgesUnlocked) {
@@ -6185,7 +6576,14 @@ export function generateAutoClipPlan(
     while (sIdx < workingSlots.length && placements.length < maxSlots * 2) {
       const slot = workingSlots[sIdx];
       const curAvgNeededPhoto = getAvgNeededPerPhoto(slot.startSec);
+      const { remImg, totalImg } = getUnusedPhotoStats();
+      const remFrac = Math.max(0.05, (targetLimit - slot.startSec) / Math.max(1, totalSpanSec));
+      const holdBackPhotosForTail =
+        totalImg > 6 && remImg > 0 && remImg / totalImg < remFrac * 0.72;
       let rawEligible = pool.filter((e) => canAssetFitUnused(e, slot.dur, true, false));
+      const activeVideoKeysCount = new Set(
+        rawEligible.filter((e) => e.kind === 'video').map((e) => e.contentKey)
+      ).size;
       if (rawEligible.length === 0) {
         const canSplitThisSlot = slot.dur >= splitFloor * 2 - 0.05 && splitSlotAtBeat(slot) !== null;
         if (!canSplitThisSlot) {
@@ -6199,19 +6597,36 @@ export function generateAutoClipPlan(
           }
         }
       }
-      let eligible = filterByMixedPriority(rawEligible, slot, false, {
+      const mixCtx = {
         prevKey: lastKey,
         avgNeededPerPhoto: curAvgNeededPhoto,
-      });
+        tailConsecPhotos,
+        holdBackPhotosForTail,
+        lastWasVideo: lastKind === 'video',
+        activeVideoKeysCount,
+      };
+      let eligible = filterByMixedPriority(rawEligible, slot, false, mixCtx);
 
-      // Showcase unused photos on crisp punch cuts (never micro-chopping if recent clips were photos or slot gets < 1.0s)
+      // Showcase unused photos on crisp punch cuts proportionally across the track without 3.27 <-> 1.09 ping-pong
+      // and never re-carve an already carved leftSlot into a photo-punch wall.
+      const proportionalReserve = totalImg > 4 ? Math.floor(totalImg * remFrac * 0.45) : 0;
+      const prev1Short = placements.length >= 1 && placements[placements.length - 1].durationSec <= shortBeatMaxSec + 0.02;
+      const prev2Short = placements.length >= 2 && placements[placements.length - 2].durationSec <= shortBeatMaxSec + 0.02;
+      const punchWouldPingPong = prev1Short || (prev2Short && placements.length % 2 === 0);
       if (
+        !carvedPunchLeftSlots.has(slot) &&
+        rhythm !== 'smooth' &&
+        editorialProfile !== 'dream' &&
+        editorialProfile !== 'cinema_flow' &&
+        tailConsecPhotos === 0 &&
         curAvgNeededPhoto <= Math.max(shortBeatMaxSec, musicalBeatSec * 3.0) &&
         hasMixedPool &&
         mediaPriority !== 'video_first' &&
         eligible.length > 0 &&
         eligible.every((e) => e.kind === 'video' && (usageCountByKey.get(e.contentKey) ?? 0) >= 1) &&
-        (placements.length === 0 || placements[placements.length - 1].durationSec > shortBeatMaxSec) &&
+        !punchWouldPingPong &&
+        remImg > proportionalReserve &&
+        (slot.section === 'drop' || slot.energy >= 0.56 || totalImg <= 6 || totalImg >= poolVideos.length * 2) &&
         poolImages.some(
           (img) =>
             !usedImageKeys.has(img.contentKey) &&
@@ -6224,8 +6639,16 @@ export function generateAutoClipPlan(
           slot.section !== 'beatless' &&
           splitGuard < maxStrictSplits
         ) {
-          const punchBeats =
-            beatSec * (2 * beatSubdiv) <= shortBeatMaxSec + 0.02 ? 2 * beatSubdiv : beatSubdiv;
+          const useFourBeats =
+            slot.beatEndIdx - slot.beatStartIdx >= 5 * beatSubdiv &&
+            slot.energy < 0.72 &&
+            placements.length % 2 === 1 &&
+            beatSec * (4 * beatSubdiv) <= maxClipBound * 0.5;
+          const punchBeats = useFourBeats
+            ? 4 * beatSubdiv
+            : beatSec * (2 * beatSubdiv) <= shortBeatMaxSec + 0.02
+              ? 2 * beatSubdiv
+              : beatSubdiv;
           const splitIdx = slot.beatEndIdx - punchBeats;
           if (splitIdx > slot.beatStartIdx) {
             const splitT = Number(beatTimes[splitIdx].toFixed(3));
@@ -6234,11 +6657,11 @@ export function generateAutoClipPlan(
             const minPunchRight =
               rhythm === 'auto' && minClipBound >= 1.5
                 ? Math.max(0.85, musicalBeatSec * 1.8)
-                : 0.35;
+                : 0.45;
             if (
               leftDur >= Math.max(0.95, musicalBeatSec * 1.9) &&
               rightDur >= minPunchRight &&
-              rightDur <= shortBeatMaxSec + 0.02
+              (useFourBeats || rightDur <= shortBeatMaxSec + 0.02)
             ) {
               splitGuard++;
               const midImpact = computeCutImpactAtBeat(splitIdx, slot.cutImpact);
@@ -6268,6 +6691,7 @@ export function generateAutoClipPlan(
                 isPreDrop: slot.isPreDrop,
               };
               if (remainingVideosHaveSlices) {
+                carvedPunchLeftSlots.add(leftSlot);
                 workingSlots.splice(sIdx, 1, leftSlot, rightSlot);
                 continue;
               }
@@ -6276,8 +6700,12 @@ export function generateAutoClipPlan(
         }
       }
 
-      if (eligible.length === 0) {
-        if (hasAnyUnusedFootage(splitFloor) && splitGuard < maxStrictSplits) {
+      let nonAdjFitsNow =
+        !avoidAdjacentRepeat ||
+        uniqueKeyCount <= 1 ||
+        eligible.some((e) => e.contentKey !== lastKey);
+      if (eligible.length === 0 || !nonAdjFitsNow) {
+        if (hasAnyUnusedFootage(splitFloor, lastKey) && splitGuard < maxStrictSplits) {
           const pair = splitSlotAtBeat(slot);
           if (pair) {
             splitGuard++;
@@ -6285,13 +6713,32 @@ export function generateAutoClipPlan(
             continue;
           }
         }
-        rawEligible = pool.filter((e) => canAssetFitUnused(e, slot.dur, false, false));
-        eligible = filterByMixedPriority(rawEligible, slot, false, {
-          prevKey: lastKey,
-          avgNeededPerPhoto: curAvgNeededPhoto,
-        });
+        if (eligible.length === 0) {
+          rawEligible = pool.filter((e) => canAssetFitUnused(e, slot.dur, false, false));
+          eligible = filterByMixedPriority(rawEligible, slot, false, mixCtx);
+          nonAdjFitsNow =
+            !avoidAdjacentRepeat ||
+            uniqueKeyCount <= 1 ||
+            eligible.some((e) => e.contentKey !== lastKey);
+        }
+        // First try splitting finely for ANY OTHER unused asset key (`cKey !== lastKey`), OR unlocking secondary outer ranges,
+        // BEFORE ever allowing consecutive slices from `lastKey`.
+        if (
+          (!nonAdjFitsNow || eligible.length === 0) &&
+          hasAnyUnusedFootage(fineSplitFloor, lastKey) &&
+          splitGuard < maxStrictSplits
+        ) {
+          const finePair = splitSlotAtBeat(slot, fineSplitFloor);
+          if (finePair) {
+            splitGuard++;
+            workingSlots.splice(sIdx, 1, finePair[0], finePair[1]);
+            continue;
+          }
+        }
+        if ((!nonAdjFitsNow || eligible.length === 0) && unlockSecondaryEdgeRanges()) {
+          continue;
+        }
         if (eligible.length === 0 && rawEligible.length > 0) {
-          // If only one unique video/asset remains, allow consecutive distinct slices from it
           eligible = rawEligible;
         }
         if (
@@ -6307,15 +6754,16 @@ export function generateAutoClipPlan(
           }
         }
       }
-      // If only unused photos remain once videos are spent and slot exceeds photo target duration, split smoothly on beats
-      // while preserving readable pacing (>= 1.05s or minClipBound * 0.65) in strictSingleUse mode.
+      // If only unused photos fit this slot and it exceeds target pacing, split rhythmically on beats
+      // with varied 2..5 musical-beat durations matched to section rather than flat 1.09s strobe bursts.
       if (
         hasMixedPool &&
         mediaPriority !== 'video_first' &&
         eligible.length > 0 &&
         eligible.every((e) => e.kind === 'image') &&
         slot.beatEndIdx - slot.beatStartIdx >= 2 * beatSubdiv &&
-        splitGuard < maxStrictSplits
+        splitGuard < maxStrictSplits &&
+        !(tailConsecPhotos >= 4 && slot.dur <= Math.max(4.5, maxClipBound * 0.6))
       ) {
         const isCalmPhotoSlot =
           slot.section === 'intro' ||
@@ -6326,28 +6774,34 @@ export function generateAutoClipPlan(
           rhythm === 'beats_1' || rhythm === 'beats_2'
             ? Math.max(shortBeatMaxSec, musicalBeatSec * 2.4)
             : isCalmPhotoSlot && strictSingleUse
-              ? Math.max(minClipBound, shortBeatMaxSec, musicalBeatSec * 4.2, 2.2)
-              : Math.max(minClipBound * 0.85, shortBeatMaxSec, musicalBeatSec * 3.0, 1.65);
+              ? Math.max(minClipBound, shortBeatMaxSec, musicalBeatSec * 4.4, 2.35)
+              : tailConsecShort >= 2
+                ? Math.max(minClipBound * 0.95, musicalBeatSec * 3.8, 2.1)
+                : Math.max(minClipBound * 0.85, shortBeatMaxSec, musicalBeatSec * 3.1, 1.65);
         const photoSplitThreshold =
           curAvgNeededPhoto > 0.25
-            ? Math.min(maxClipBound, Math.max(basePhotoCap, curAvgNeededPhoto * 1.65))
+            ? Math.min(maxClipBound, Math.max(basePhotoCap, curAvgNeededPhoto * 1.7))
             : basePhotoCap;
 
         if (slot.dur > photoSplitThreshold) {
           const readableMinFloor =
             rhythm === 'beats_1' || rhythm === 'beats_2'
-              ? 0.42
-              : Math.max(0.95, minClipBound * 0.6, musicalBeatSec * 1.9);
+              ? Math.max(0.45, beatSec * beatSubdiv * 0.95)
+              : isCalmPhotoSlot
+                ? Math.max(1.6, minClipBound * 0.8, musicalBeatSec * 3.0)
+                : tailConsecShort >= 2 || (tailConsecPhotos % 2 === 1 && slot.energy < 0.72)
+                  ? Math.max(1.5, minClipBound * 0.75, musicalBeatSec * 2.8)
+                  : Math.max(0.95, minClipBound * 0.6, musicalBeatSec * 1.9);
           const photoFloor =
             curAvgNeededPhoto > 0.25
               ? Math.max(
                   readableMinFloor,
-                  Math.min(maxClipBound * 0.72, Math.max(musicalBeatSec * 2.0, curAvgNeededPhoto * 0.92))
+                  Math.min(maxClipBound * 0.72, Math.max(readableMinFloor, curAvgNeededPhoto * 0.95))
                 )
               : Math.max(
                   readableMinFloor,
-                  rhythm === 'beats_1' || rhythm === 'beats_2' || slot.section === 'drop' || !strictSingleUse
-                    ? Math.min(musicalBeatSec * 2.1, shortBeatMaxSec * 0.85)
+                  rhythm === 'beats_1' || rhythm === 'beats_2' || (slot.section === 'drop' && tailConsecShort < 2) || !strictSingleUse
+                    ? Math.min(musicalBeatSec * 2.2, shortBeatMaxSec * 0.9)
                     : Math.min(minClipBound * 0.95, musicalBeatSec * 3.8)
                 );
           const photoPair = splitSlotAtBeat(slot, photoFloor);
@@ -6367,6 +6821,15 @@ export function generateAutoClipPlan(
       const chosen = pickStrictCandidate(eligible, slot);
       const { sourceStartSec, rate } = takeUnusedSlice(chosen, slot.dur, false, placements.length);
       placements.push(buildPlacementForSlot(slot, placements.length, chosen, sourceStartSec, rate));
+      if (chosen.kind === 'image') {
+        tailConsecPhotos++;
+        if (slot.dur <= shortBeatMaxSec + 0.05) tailConsecShort++;
+        else tailConsecShort = 0;
+      } else {
+        tailConsecPhotos = 0;
+        tailConsecShort = 0;
+      }
+      lastKind = chosen.kind;
       last3Key = last2Key;
       last2Key = lastKey;
       lastKey = chosen.contentKey;

@@ -506,6 +506,10 @@ export async function exportStudioVideo(params: {
         manualBpm: effectiveConfig.manualBpm,
         offsetSec: effectiveConfig.beatOffsetSec,
         downbeatShift: effectiveConfig.beatDownbeatShift,
+        monoData,
+        sampleRate: audioSampleRate,
+        trimStart: effectiveConfig.trimStart,
+        sensitivity: effectiveConfig.beatSensitivity,
       });
       autoCuts = computeBeatCutsFromGrid(
         calibratedGrid,

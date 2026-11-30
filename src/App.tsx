@@ -653,11 +653,17 @@ export default function App() {
       manualBpm: config.manualBpm,
       offsetSec: config.beatOffsetSec,
       downbeatShift: config.beatDownbeatShift,
+      monoData: monoDataRef.current,
+      sampleRate: audio?.sampleRate,
+      trimStart: config.trimStart,
+      sensitivity: config.beatSensitivity,
     });
   }, [
+    audio,
     config.beatDownbeatShift,
     config.beatGridMode,
     config.beatOffsetSec,
+    config.beatSensitivity,
     config.manualBpm,
     config.trimEnd,
     config.trimStart,
@@ -791,8 +797,8 @@ export default function App() {
               upcoming.id,
               Math.min(maxSafe, Math.max(0, upcoming.sourceStartSec % vDur))
             );
-            // Critical 0.75–1.25s lookahead before clip switch: decode exact sourceStartSec frame beforehand
-            if (dt <= 1.25) {
+            // Critical 0.75–1.35s lookahead before clip switch (covers beatCenteredTransitions pre-half): decode exact sourceStartSec frame beforehand
+            if (dt <= 1.35) {
               urgentPreseekIds.add(upcoming.id);
             }
           }
@@ -4255,7 +4261,13 @@ export default function App() {
       clipDuration,
       localPlayhead,
       nextMode,
-      cfg.manualBpm
+      cfg.manualBpm,
+      {
+        monoData: monoDataRef.current,
+        sampleRate: audioRef.current.sampleRate,
+        trimStart: cfg.trimStart,
+        sensitivity: cfg.beatSensitivity,
+      }
     );
     pushImmediateHistory();
     setConfig((prev) => ({

@@ -3654,3 +3654,317 @@ test('pickAutoReplacementForTimelineClip rotates across full mixed media bin wit
 
 
 
+test('generateAutoClipPlan merges duplicate trimmed video bin entries into one non-overlapping strict pool', () => {
+  const mkDupV = (
+    id: string,
+    defaultSourceStartSec: number,
+    defaultSourceEndSec: number
+  ): MediaBinItem => ({
+    id,
+    kind: 'video',
+    fileName: 'shared_hero_take.mp4',
+    fileSize: 8_400_000,
+    url: `blob:${id}`,
+    width: 1920,
+    height: 1080,
+    videoDuration: 42,
+    defaultDurationSec: 42,
+    defaultSourceStartSec,
+    defaultSourceEndSec,
+  });
+
+  const bin: MediaBinItem[] = [
+    mkDupV('hero_trim_a', 2, 24),
+    mkDupV('hero_trim_b', 10, 38),
+    {
+      id: 'broll_1',
+      kind: 'video',
+      fileName: 'broll_1.mp4',
+      fileSize: 4_200_000,
+      url: 'blob:broll_1',
+      width: 1920,
+      height: 1080,
+      videoDuration: 24,
+      defaultDurationSec: 24,
+    },
+    {
+      id: 'photo_1',
+      kind: 'image',
+      fileName: 'still_1.jpg',
+      fileSize: 220_000,
+      url: 'blob:photo_1',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    },
+    {
+      id: 'photo_2',
+      kind: 'image',
+      fileName: 'still_2.jpg',
+      fileSize: 230_000,
+      url: 'blob:photo_2',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    },
+  ];
+
+  const totalSec = 38;
+  const beats = Array.from({ length: 76 }, (_, i) => Number((i * 0.5).toFixed(2)));
+  const grid = { bpm: 120, beatSec: 0.5, beats, downbeatOffset: 0 };
+
+  const plan = generateAutoClipPlan(bin, grid, [], 0, totalSec, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    fillToTargetEnd: true,
+    strictSingleUse: true,
+    avoidAdjacentRepeat: true,
+    hasAudio: true,
+    excludeEdgeSec: 2,
+    variationSeed: 5551,
+  });
+
+  assert.ok(plan.length >= 6);
+  const byId = new Map(bin.map((b) => [b.id, b]));
+  for (let i = 1; i < plan.length; i++) {
+    assert.notEqual(
+      byId.get(plan[i].binItemId)?.fileName,
+      byId.get(plan[i - 1].binItemId)?.fileName,
+      `Duplicate trimmed entries placed adjacent at index ${i}`
+    );
+  }
+
+  const sharedSlices = plan
+    .filter((p) => byId.get(p.binItemId)?.fileName === 'shared_hero_take.mp4')
+    .map((p) => [p.sourceStartSec, p.sourceStartSec + p.durationSec * p.playbackRate] as const);
+  assert.ok(sharedSlices.length >= 3);
+  for (let i = 0; i < sharedSlices.length; i++) {
+    for (let j = i + 1; j < sharedSlices.length; j++) {
+      const overlap =
+        Math.min(sharedSlices[i][1], sharedSlices[j][1]) -
+        Math.max(sharedSlices[i][0], sharedSlices[j][0]);
+      assert.ok(
+        overlap <= 0.05,
+        `Overlapping slices across duplicate trimmed entries: [${sharedSlices[i]}] vs [${sharedSlices[j]}]`
+      );
+    }
+  }
+});
+
+test('realistic 77-item mixed bin (9 unique + 3 duplicate videos, 65 photos) covers 187.68s cleanly at 110 and 220 BPM', () => {
+  const uniqueVidDurs = [68, 34, 30, 26, 22, 18, 16, 14, 12];
+  const videos: MediaBinItem[] = uniqueVidDurs.map((dur, idx) => ({
+    id: `vid_${idx}`,
+    kind: 'video',
+    fileName: `clip_${idx}.mp4`,
+    fileSize: 5_000_000 + idx * 100_000,
+    url: `blob:vid_${idx}`,
+    width: 1920,
+    height: 1080,
+    videoDuration: dur,
+    defaultDurationSec: dur,
+  }));
+  for (let d = 0; d < 3; d++) {
+    videos.push({
+      ...videos[d + 1],
+      id: `vid_dup_${d}`,
+      url: `blob:vid_dup_${d}`,
+      defaultSourceStartSec: 1.5 + d,
+      defaultSourceEndSec: uniqueVidDurs[d + 1] - (1.5 + d),
+    });
+  }
+  const photos: MediaBinItem[] = Array.from({ length: 65 }, (_, i) => ({
+    id: `img_${i}`,
+    kind: 'image',
+    fileName: `photo_${i}.jpg`,
+    fileSize: 250_000 + i * 1_000,
+    url: `blob:img_${i}`,
+    width: 1920,
+    height: 1080,
+    defaultDurationSec: 4,
+  }));
+  const bin = [...videos, ...photos];
+  assert.equal(bin.length, 77);
+  const byId = new Map(bin.map((b) => [b.id, b]));
+  const totalSec = 187.68;
+
+  for (const bpm of [110, 220]) {
+    const beatSec = 60 / bpm;
+    const grid = resolveCalibratedBeatGrid(
+      {
+        bpm,
+        exactBpm: bpm,
+        beatSec,
+        beats: Array.from(
+          { length: Math.floor((totalSec - 0.11) / beatSec) },
+          (_, i) => Number((0.11 + i * beatSec).toFixed(3))
+        ),
+        downbeatOffset: 0,
+        anchorSec: 0.11,
+      },
+      totalSec,
+      { mode: 'custom_bpm', manualBpm: bpm }
+    );
+
+    const plan = generateAutoClipPlan(bin, grid, [], 0, totalSec, {
+      mode: 'auto_rhythm',
+      rhythm: 'auto',
+      strictSingleUse: true,
+      avoidAdjacentRepeat: true,
+      fillToTargetEnd: true,
+      hasAudio: true,
+      excludeEdgeSec: 4,
+      syncAnalysisMode: 'energy_arrangement',
+      arrangementDynamics: 0.7,
+      variationSeed: 12345,
+    });
+
+    const covered = plan.reduce((s, p) => s + p.durationSec, 0);
+    assert.ok(covered >= 184, `BPM ${bpm}: expected >=184s coverage, got ${covered.toFixed(2)}s`);
+    assert.equal(
+      plan.filter((p) => p.durationSec < 0.99).length,
+      0,
+      `BPM ${bpm}: expected 0 sub-1.0s clips`
+    );
+
+    const usedImgs = new Set<string>();
+    const vidSlices = new Map<string, Array<[number, number]>>();
+    let maxConsecImg = 0;
+    let curConsecImg = 0;
+
+    for (let i = 0; i < plan.length; i++) {
+      const p = plan[i];
+      const item = byId.get(p.binItemId)!;
+      if (i > 0) {
+        assert.notEqual(
+          item.fileName,
+          byId.get(plan[i - 1].binItemId)?.fileName,
+          `BPM ${bpm}: adjacent file repeat at clip ${i} (${item.fileName})`
+        );
+        const nearestBeat = grid.beats.reduce(
+          (best, b) => Math.min(best, Math.abs(b - p.startSec)),
+          Infinity
+        );
+        assert.ok(nearestBeat <= 0.03, `BPM ${bpm}: off-beat cut at ${p.startSec}s (dist=${nearestBeat})`);
+      }
+      if (item.kind === 'image') {
+        assert.ok(!usedImgs.has(item.fileName), `BPM ${bpm}: image reused (${item.fileName})`);
+        usedImgs.add(item.fileName);
+        curConsecImg++;
+        if (curConsecImg > maxConsecImg) maxConsecImg = curConsecImg;
+      } else {
+        curConsecImg = 0;
+        const list = vidSlices.get(item.fileName) ?? [];
+        const s = p.sourceStartSec;
+        const e = p.sourceStartSec + p.durationSec * p.playbackRate;
+        for (const [ps, pe] of list) {
+          assert.ok(
+            Math.min(e, pe) - Math.max(s, ps) <= 0.05,
+            `BPM ${bpm}: overlapping slice for ${item.fileName}: [${ps},${pe}] vs [${s},${e}]`
+          );
+        }
+        list.push([s, e]);
+        vidSlices.set(item.fileName, list);
+      }
+    }
+
+    assert.ok(usedImgs.size >= 20, `BPM ${bpm}: expected >=20 unique photos used, got ${usedImgs.size}`);
+    assert.ok(maxConsecImg <= 6, `BPM ${bpm}: expected maxConsecImg <= 6, got ${maxConsecImg}`);
+  }
+});
+
+test('resolveCalibratedBeatGrid in custom_bpm mode re-locks phase and downbeatOffset onto true kick transients', () => {
+  const sr = 8000;
+  const totalSec = 24;
+  const mono = new Float32Array(sr * totalSec);
+  const trueBpm = 120;
+  const trueAnchor = 0.25;
+
+  for (let i = 0; trueAnchor + i * 0.5 < totalSec - 0.1; i++) {
+    const t = trueAnchor + i * 0.5;
+    const s0 = Math.round(t * sr);
+    const barPos = (((i - 2) % 4) + 4) % 4;
+    const kickAmp = barPos === 0 ? 1.0 : barPos === 2 ? 0.65 : 0.45;
+    for (let j = 0; j < 420 && s0 + j < mono.length; j++) {
+      mono[s0 + j] += Math.sin((j / sr) * 2 * Math.PI * 58) * Math.exp(-j / 140) * kickAmp;
+    }
+    if (barPos === 1 || barPos === 3) {
+      for (let j = 0; j < 260 && s0 + j < mono.length; j++) {
+        mono[s0 + j] += Math.sin((j / sr) * 2 * Math.PI * 1950) * Math.exp(-j / 75) * 0.22;
+      }
+    }
+  }
+
+  const staleRawGrid = {
+    bpm: 118,
+    exactBpm: 118,
+    beatSec: 60 / 118,
+    beats: [0.04, 0.55, 1.06, 1.57],
+    downbeatOffset: 0,
+    anchorSec: 0.04,
+  };
+
+  const relocked = resolveCalibratedBeatGrid(staleRawGrid, totalSec, {
+    mode: 'custom_bpm',
+    manualBpm: trueBpm,
+    monoData: mono,
+    sampleRate: sr,
+    trimStart: 0,
+    sensitivity: 1.0,
+  });
+
+  assert.equal(relocked.exactBpm, 120);
+  const phaseErr = Math.min(
+    Math.abs((relocked.anchorSec ?? 0) - trueAnchor),
+    Math.abs((relocked.anchorSec ?? 0) + 0.5 - trueAnchor),
+    Math.abs((relocked.anchorSec ?? 0) - 0.5 - trueAnchor)
+  );
+  assert.ok(phaseErr <= 0.035, `Expected custom_bpm anchorSec ~0.25s, got ${relocked.anchorSec}s`);
+  const bar1Beat = relocked.beats[relocked.downbeatOffset ?? 0];
+  const bar1Phase = ((bar1Beat - trueAnchor) / 0.5 + 400) % 4;
+  assert.ok(
+    Math.abs(bar1Phase - 2) <= 0.12 || Math.abs(bar1Phase - 2) >= 3.88,
+    `Expected Beat-1 downbeat on accented kick index (t=1.25s + 2k), got bar1Beat=${bar1Beat}s`
+  );
+});
+
+test('computeAutoBeatAlignedClips at 220 BPM applies double-time beatSubdiv and energy_arrangement phrasing across Beat Sync modes', () => {
+  const totalSec = 60;
+  const beatSec = 60 / 220;
+  const grid = resolveCalibratedBeatGrid(
+    {
+      bpm: 220,
+      exactBpm: 220,
+      beatSec,
+      beats: Array.from(
+        { length: Math.floor((totalSec - 0.1) / beatSec) },
+        (_, i) => Number((0.1 + i * beatSec).toFixed(3))
+      ),
+      downbeatOffset: 0,
+      anchorSec: 0.1,
+    },
+    totalSec,
+    { mode: 'custom_bpm', manualBpm: 220 }
+  );
+
+  const b1 = computeAutoBeatAlignedClips(12, totalSec, grid, [], 0, 'beats_1', undefined, undefined, {
+    syncAnalysisMode: 'energy_arrangement',
+    arrangementDynamics: 0.7,
+  });
+  const b4 = computeAutoBeatAlignedClips(12, totalSec, grid, [], 0, 'beats_4', undefined, undefined, {
+    syncAnalysisMode: 'energy_arrangement',
+    arrangementDynamics: 0.7,
+  });
+  const fit = computeAutoBeatAlignedClips(12, totalSec, grid, [], 0, 'fit_track', undefined, undefined, {
+    syncAnalysisMode: 'energy_arrangement',
+    arrangementDynamics: 0.7,
+  });
+
+  const avgB1 = b1.reduce((s, c) => s + c.durationSec, 0) / b1.length;
+  const avgB4 = b4.reduce((s, c) => s + c.durationSec, 0) / b4.length;
+  assert.ok(avgB1 >= 0.48 && avgB1 <= 0.62, `220 BPM beats_1 should use 2x musical beat (~0.545s), got ${avgB1.toFixed(3)}s`);
+  assert.ok(avgB4 >= 1.95 && avgB4 <= 2.35, `220 BPM beats_4 should use 2x 4-beat bar (~2.18s), got ${avgB4.toFixed(3)}s`);
+  assert.equal(fit.length, 12);
+  const fitTotal = fit.reduce((s, c) => s + c.durationSec, 0);
+  assert.ok(Math.abs(fitTotal - totalSec) < 0.05, `fit_track must span full ${totalSec}s, got ${fitTotal}`);
+});
