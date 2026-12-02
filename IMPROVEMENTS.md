@@ -38,7 +38,7 @@ This document summarizes the stability, audio/beat synchronization, timeline erg
 - Updated `package.json`: set `name` to `"neuromicon-studio"`, added `description`, `keywords`, `license: "MIT"`, and added standardized scripts:
   - `npm run typecheck` (`tsc --noEmit`)
   - `npm run lint` (`tsc --noEmit`)
-  - `npm test` (`node --import tsx --test src/utils/__tests__/studioLogic.test.ts` — 27 passing tests covering beat analysis, melodic novelty, NLE clip insertion/trimming, `mediaErrors`, `projectStorage` v5 schema guards, `resolveBeatPulseScale`, ID3v2, SRT/VTT, and HSV math).
+  - `npm test` (`node --import tsx --test src/utils/__tests__/studioLogic.test.ts` — 71 passing tests covering beat analysis, melodic novelty, NLE clip insertion/trimming, `beat_cut` parity, `mediaErrors`, `projectStorage` v5 schema guards, `resolveBeatPulseScale`, ID3v2, SRT/VTT, and HSV math).
 
 ---
 

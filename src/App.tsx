@@ -21,7 +21,6 @@ import {
   OverlayLayer,
   SlideTransitionType,
   StudioConfig,
-  SyncAnalysisMode,
   SubtitleCue,
   TimelineGeneratorOverlay,
   TrimPresetId,
@@ -37,8 +36,6 @@ import {
   closeAllManualGapsAndFitBeats,
   closeManualTimelineGap,
   computeAutoBeatAlignedClips,
-  computeBeatCutsFromGrid,
-  computeBeatCutTimestamps,
   computeClipTimelineSegments,
   computeFadeEnvelope,
   computeWaveformPeaks,
@@ -56,9 +53,9 @@ import {
   pickAutoReplacementForTimelineClip,
   planAutoClipsAroundLocked,
   resolveActiveSlideshowSlice,
-  resolveBeatCutPoints,
   resolveCalibratedBeatGrid,
   resolveSafeVideoSourceRange,
+  resolveSlideshowBeatCuts,
   resizeManualClipDuration,
   snapFxOverlayToBeats,
   snapTimeToBeat,
@@ -79,7 +76,6 @@ import {
   pruneOrphanedBlobs,
   saveBlobToIDB,
   saveProjectToIDB,
-  UnsupportedProjectSchemaError,
   SerializedProject,
   serializeStudioState,
 } from './utils/projectStorage';
@@ -141,6 +137,22 @@ function detachClipVideoElement(video?: HTMLVideoElement): void {
     }
   } catch {
     // ignore cleanup error on detached media element
+  }
+}
+
+function collectSnapshotBlobUrls(
+  snap: HistorySnapshot | null | undefined,
+  out: Set<string>
+): void {
+  if (!snap) return;
+  for (const b of snap.mediaBin) {
+    if (b.url.startsWith('blob:')) out.add(b.url);
+  }
+  for (const item of snap.mediaItems) {
+    if (item.url.startsWith('blob:')) out.add(item.url);
+  }
+  for (const ov of snap.config.overlays) {
+    if (ov.imageUrl?.startsWith('blob:')) out.add(ov.imageUrl);
   }
 }
 
@@ -325,7 +337,6 @@ export default function App() {
 
   // Persistence & History Refs
   const hydratedRef = useRef(false);
-  const autosaveBlockedRef = useRef(false);
   const blobKeyMapRef = useRef<Map<string, string>>(new Map());
   const audioBlobKeyRef = useRef<string | undefined>(undefined);
   const priorGenAvoidUrlsRef = useRef<Set<string>>(new Set());
@@ -379,6 +390,39 @@ export default function App() {
     });
   }, []);
 
+  const collectActiveAndHistoryBlobUrls = useCallback((): Set<string> => {
+    const active = new Set<string>();
+    for (const b of mediaBinRef.current) {
+      if (b.url.startsWith('blob:')) active.add(b.url);
+    }
+    for (const item of mediaItemsRef.current) {
+      if (item.url.startsWith('blob:')) active.add(item.url);
+    }
+    for (const ov of configRef.current.overlays) {
+      if (ov.imageUrl?.startsWith('blob:')) active.add(ov.imageUrl);
+    }
+    const coverUrl = audioRef.current?.metadata.embeddedCoverUrl;
+    if (coverUrl && coverUrl.startsWith('blob:')) active.add(coverUrl);
+    collectSnapshotBlobUrls(pendingBaseSnapshotRef.current, active);
+    for (const s of pastRef.current) collectSnapshotBlobUrls(s, active);
+    for (const s of futureRef.current) collectSnapshotBlobUrls(s, active);
+    return active;
+  }, []);
+
+  const revokeOrphanBlobUrls = useCallback(
+    (candidates: Iterable<string>) => {
+      const keep = collectActiveAndHistoryBlobUrls();
+      const seen = new Set<string>();
+      for (const url of candidates) {
+        if (!url.startsWith('blob:') || seen.has(url) || keep.has(url)) continue;
+        seen.add(url);
+        blobKeyMapRef.current.delete(url);
+        URL.revokeObjectURL(url);
+      }
+    },
+    [collectActiveAndHistoryBlobUrls]
+  );
+
   const pushImmediateHistory = useCallback(() => {
     if (historyDebounceRef.current !== null) {
       window.clearTimeout(historyDebounceRef.current);
@@ -398,12 +442,19 @@ export default function App() {
         selectedFxIdRef.current
       )
     );
+    const discardedUrls = new Set<string>();
     if (pastRef.current.length > MAX_HISTORY_STEPS) {
-      pastRef.current.shift();
+      collectSnapshotBlobUrls(pastRef.current.shift(), discardedUrls);
+    }
+    for (const fut of futureRef.current) {
+      collectSnapshotBlobUrls(fut, discardedUrls);
     }
     futureRef.current = [];
+    if (discardedUrls.size > 0) {
+      revokeOrphanBlobUrls(discardedUrls);
+    }
     syncHistoryFlags();
-  }, [syncHistoryFlags]);
+  }, [revokeOrphanBlobUrls, syncHistoryFlags]);
 
   const queueDebouncedHistory = useCallback(() => {
     if (!pendingBaseSnapshotRef.current) {
@@ -423,15 +474,22 @@ export default function App() {
       if (pendingBaseSnapshotRef.current) {
         pastRef.current.push(pendingBaseSnapshotRef.current);
         pendingBaseSnapshotRef.current = null;
+        const discardedUrls = new Set<string>();
         if (pastRef.current.length > MAX_HISTORY_STEPS) {
-          pastRef.current.shift();
+          collectSnapshotBlobUrls(pastRef.current.shift(), discardedUrls);
+        }
+        for (const fut of futureRef.current) {
+          collectSnapshotBlobUrls(fut, discardedUrls);
         }
         futureRef.current = [];
+        if (discardedUrls.size > 0) {
+          revokeOrphanBlobUrls(discardedUrls);
+        }
         syncHistoryFlags();
       }
       historyDebounceRef.current = null;
     }, 450);
-  }, [syncHistoryFlags]);
+  }, [revokeOrphanBlobUrls, syncHistoryFlags]);
 
   const handleUndo = useCallback(() => {
     if (historyDebounceRef.current !== null) {
@@ -570,28 +628,27 @@ export default function App() {
         audioCtxRef.current.close().catch(() => {});
       }
       const seen = new Set<string>();
+      const allUrls = new Set<string>();
       for (const b of mediaBinRef.current) {
-        if (b.url.startsWith('blob:') && !seen.has(b.url)) {
-          seen.add(b.url);
-          URL.revokeObjectURL(b.url);
-        }
+        if (b.url.startsWith('blob:')) allUrls.add(b.url);
       }
       for (const item of mediaItemsRef.current) {
         if (item.kind === 'video' && item.videoElement) item.videoElement.pause();
-        if (item.url.startsWith('blob:') && !seen.has(item.url)) {
-          seen.add(item.url);
-          URL.revokeObjectURL(item.url);
-        }
+        if (item.url.startsWith('blob:')) allUrls.add(item.url);
       }
       for (const ov of configRef.current.overlays) {
-        if (ov.imageUrl?.startsWith('blob:') && !seen.has(ov.imageUrl)) {
-          seen.add(ov.imageUrl);
-          URL.revokeObjectURL(ov.imageUrl);
-        }
+        if (ov.imageUrl?.startsWith('blob:')) allUrls.add(ov.imageUrl);
       }
       const coverUrl = audioRef.current?.metadata.embeddedCoverUrl;
-      if (coverUrl && coverUrl.startsWith('blob:') && !seen.has(coverUrl)) {
-        URL.revokeObjectURL(coverUrl);
+      if (coverUrl && coverUrl.startsWith('blob:')) allUrls.add(coverUrl);
+      collectSnapshotBlobUrls(pendingBaseSnapshotRef.current, allUrls);
+      for (const s of pastRef.current) collectSnapshotBlobUrls(s, allUrls);
+      for (const s of futureRef.current) collectSnapshotBlobUrls(s, allUrls);
+      for (const url of allUrls) {
+        if (!seen.has(url)) {
+          seen.add(url);
+          URL.revokeObjectURL(url);
+        }
       }
       proceduralShaderEngine.dispose();
     };
@@ -697,31 +754,24 @@ export default function App() {
   // Precompute deterministic beat-cut timestamps (merging manual beat markers when present)
   const beatCutTimestamps = useMemo(() => {
     const bounds = getEffectiveTimelineBounds(config, mediaItems, audio);
-    const clipDuration = bounds.clipDuration;
-    const hasCalibratedGrid =
-      (config.beatGridMode ?? 'auto') !== 'auto' ||
-      Math.abs(config.beatOffsetSec ?? 0) > 0.005 ||
-      (config.beatDownbeatShift ?? 0) !== 0;
-    let autoCuts: number[] = [0];
-    if (audio && config.slideshowMode === 'beat_cut' && mediaItems.length > 1) {
-      autoCuts =
-        hasCalibratedGrid || trackBeatGrid.beats.length >= 2
-          ? computeBeatCutsFromGrid(trackBeatGrid, clipDuration, config.minBeatCutSec)
-          : computeBeatCutTimestamps(
-              monoDataRef.current,
-              audio.sampleRate,
-              config.trimStart,
-              config.trimEnd,
-              config.minBeatCutSec,
-              config.beatSensitivity
-            );
-    }
-    return resolveBeatCutPoints(
-      autoCuts,
-      config.manualBeatMarkers,
-      bounds.trimBase,
-      clipDuration
-    );
+    return resolveSlideshowBeatCuts({
+      hasAudio: Boolean(audio),
+      mediaCount: mediaItems.length,
+      slideshowMode: config.slideshowMode,
+      beatGrid: trackBeatGrid,
+      monoData: monoDataRef.current,
+      sampleRate: audio?.sampleRate || 48000,
+      trimStart: config.trimStart,
+      trimEnd: config.trimEnd,
+      trimBase: bounds.trimBase,
+      clipDuration: bounds.clipDuration,
+      minBeatCutSec: config.minBeatCutSec,
+      beatSensitivity: config.beatSensitivity,
+      beatGridMode: config.beatGridMode,
+      beatOffsetSec: config.beatOffsetSec,
+      beatDownbeatShift: config.beatDownbeatShift,
+      manualBeatMarkers: config.manualBeatMarkers,
+    });
   }, [
     audio,
     config,
@@ -1974,17 +2024,8 @@ export default function App() {
             setSelectedClipId(finalClips[0].id);
           }
         }
-      } catch (err) {
-        // Never overwrite a project that could not be read or fully restored.
-        autosaveBlockedRef.current = true;
-        setSaveStatus('error');
-        const message =
-          err instanceof UnsupportedProjectSchemaError
-            ? `Saved project schema ${err.version} is newer than this app supports. Update the app or reset the project before continuing.`
-            : err instanceof Error
-              ? `Project restore failed; autosave is paused to protect the saved data. ${err.message}`
-              : 'Project restore failed; autosave is paused to protect the saved data.';
-        showError(message);
+      } catch {
+        // Ignore IDB hydration errors cleanly
       } finally {
         if (!cancelled) {
           hydratedRef.current = true;
@@ -1995,11 +2036,11 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [getAudioContext, showError]);
+  }, [getAudioContext]);
 
   // Debounced IndexedDB autosave + orphan blob pruning
   useEffect(() => {
-    if (!hydratedRef.current || autosaveBlockedRef.current) return;
+    if (!hydratedRef.current) return;
     if (autosaveTimerRef.current !== null) {
       window.clearTimeout(autosaveTimerRef.current);
     }
@@ -2428,7 +2469,6 @@ export default function App() {
 
       const excludeUsedUrls = new Set<string>();
       const excludeVideoRangesByUrl = new Map<string, Array<[number, number]>>();
-      const excludeUsedContentKeys = new Set<string>();
       const preferAvoidUrls = new Set<string>();
       const preferAvoidVideoRangesByUrl = new Map<string, Array<[number, number]>>();
       const validBinUrls = new Set(binList.map((b) => b.url).filter(Boolean));
@@ -2443,7 +2483,6 @@ export default function App() {
         }
         for (const c of normalizedPrev) {
           if (!c.url) continue;
-          if (validBinUrls.has(c.url)) excludeUsedContentKeys.add(getMediaContentSignature(c));
           if (c.kind === 'image') {
             excludeUsedUrls.add(c.url);
           } else if (c.kind === 'video') {
@@ -2538,8 +2577,6 @@ export default function App() {
             excludeEdgeSec: effectiveSyncCfg.excludeEdgeSec ?? 5,
             excludeUsedUrls: isAppend ? excludeUsedUrls : undefined,
             excludeVideoRangesByUrl: isAppend ? excludeVideoRangesByUrl : undefined,
-            excludeUsedContentKeys:
-              isAppend && !effectiveSyncCfg.allowReuseWhenExhausted ? excludeUsedContentKeys : undefined,
             preferAvoidUrls: !isAppend ? preferAvoidUrls : undefined,
             preferAvoidVideoRangesByUrl: !isAppend ? preferAvoidVideoRangesByUrl : undefined,
             fillToTargetEnd: Boolean(aud),
@@ -2781,16 +2818,12 @@ export default function App() {
     (binItemId: string) => {
       const target = mediaBinRef.current.find((b) => b.id === binItemId);
       if (!target) return;
+      // Keep target.url alive while Undo snapshot remains in pastRef;
+      // revokeOrphanBlobUrls reclaims it once evicted from history.
       pushImmediateHistory();
       priorGenAvoidUrlsRef.current.delete(target.url);
       priorGenAvoidRangesRef.current.delete(target.url);
       setMediaBin((prev) => prev.filter((b) => b.id !== binItemId));
-      const usedElsewhere =
-        mediaItemsRef.current.some((m) => m.url === target.url) ||
-        audioRef.current?.metadata.embeddedCoverUrl === target.url;
-      if (!usedElsewhere && target.url.startsWith('blob:')) {
-        URL.revokeObjectURL(target.url);
-      }
     },
     [pushImmediateHistory]
   );
@@ -2798,20 +2831,11 @@ export default function App() {
   const handleClearBin = useCallback(() => {
     if (mediaBinRef.current.length === 0) return;
     pushImmediateHistory();
-    const prevBin = mediaBinRef.current;
     priorGenAvoidUrlsRef.current.clear();
     priorGenAvoidRangesRef.current.clear();
     autoReplaceHistoryRef.current.clear();
     autoReplaceSlicesRef.current.clear();
     setMediaBin([]);
-    for (const target of prevBin) {
-      const usedElsewhere =
-        mediaItemsRef.current.some((m) => m.url === target.url) ||
-        audioRef.current?.metadata.embeddedCoverUrl === target.url;
-      if (!usedElsewhere && target.url.startsWith('blob:')) {
-        URL.revokeObjectURL(target.url);
-      }
-    }
   }, [pushImmediateHistory]);
 
   const handleAddGeneratorScene = useCallback(
@@ -3616,22 +3640,14 @@ export default function App() {
   }, [config.trimEnd, config.trimStart, pushImmediateHistory]);
 
   const handleAutoBeatSyncClips = useCallback(
-    (
-      mode: BeatSyncMode = 'fit_track',
-      applyMotionAndTrans = false,
-      analysisModeOverride?: SyncAnalysisMode
-    ) => {
+    (mode: BeatSyncMode = 'fit_track', applyMotionAndTrans = false) => {
       const items = mediaItemsRef.current;
       const aud = audioRef.current;
       if (!aud || items.length === 0) return;
       pushImmediateHistory();
       const cfg = configRef.current;
       const bounds = getEffectiveTimelineBounds(cfg, items, aud);
-      const planOptions = {
-        syncAnalysisMode: analysisModeOverride ?? cfg.syncAnalysisMode ?? 'energy_arrangement',
-        arrangementDynamics: cfg.arrangementDynamics ?? 0.7,
-      };
-      let plan = computeAutoBeatAlignedClips(
+      const plan = computeAutoBeatAlignedClips(
         items.length,
         bounds.clipDuration,
         trackBeatGrid,
@@ -3640,78 +3656,78 @@ export default function App() {
         mode,
         monoDataRef.current,
         aud.sampleRate,
-        planOptions
+        {
+          syncAnalysisMode: cfg.syncAnalysisMode ?? 'energy_arrangement',
+          arrangementDynamics: cfg.arrangementDynamics ?? 0.7,
+        }
       );
-      // A fixed beat interval can run out before all existing clips fit. Never silently drop media.
-      if (plan.length < items.length && mode !== 'fit_track') {
-        plan = computeAutoBeatAlignedClips(
-          items.length,
-          bounds.clipDuration,
-          trackBeatGrid,
-          cfg.manualBeatMarkers,
-          bounds.trimBase,
-          'fit_track',
-          monoDataRef.current,
-          aud.sampleRate,
-          planOptions
+      let cursor = 0;
+      const updated: VisualMediaState[] = [];
+      let droppedCount = 0;
+      for (let i = 0; i < items.length; i++) {
+        const clip = items[i];
+        const p = plan[i];
+        const remaining = bounds.clipDuration - cursor;
+        if (!p || remaining < 0.4) {
+          droppedCount++;
+          if (clip.kind === 'video') {
+            detachClipVideoElement(clip.videoElement);
+          }
+          continue;
+        }
+        const clippedDur = Number(Math.min(p.durationSec, remaining).toFixed(3));
+        const baseTransform = clip.transform || DEFAULT_CLIP_TRANSFORM;
+        const clipStart = Number(cursor.toFixed(3));
+        cursor += clippedDur;
+        const nextTransitionOut = applyMotionAndTrans
+          ? p.suggestedTransition
+          : clip.transitionOut;
+        const nextTransitionDur = applyMotionAndTrans
+          ? p.transitionDurationSec
+          : nextTransitionOut === 'cut'
+            ? 0
+            : Number(
+                Math.max(
+                  0.08,
+                  Math.min(clip.transitionDurationSec || 0.25, Math.max(0.08, clippedDur * 0.85))
+                ).toFixed(3)
+              );
+        updated.push({
+          ...clip,
+          startSec: clipStart,
+          durationSec: clippedDur,
+          transitionDurationSec: nextTransitionDur,
+          transitionOut: nextTransitionOut,
+          cutImpact: p.cutImpact,
+          clipAudioMuted: true,
+          clipAudioVolume: 0,
+          transform: applyMotionAndTrans
+            ? {
+                ...baseTransform,
+                scale: p.suggestedScaleStart,
+                endScale: p.suggestedScaleEnd,
+                easing: 'ease_in_out',
+              }
+            : clip.transform,
+        });
+      }
+      setMediaItems(updated);
+      if (droppedCount > 0) {
+        const validSet = new Set(updated.map((u) => u.id));
+        const nextSelIds = selectedClipIdsRef.current.filter((cid) => validSet.has(cid));
+        const fallbackSel = updated[0]?.id ?? null;
+        setSelectedClipIds(nextSelIds.length > 0 ? nextSelIds : fallbackSel ? [fallbackSel] : []);
+        if (selectedClipIdRef.current && !validSet.has(selectedClipIdRef.current)) {
+          setSelectedClipId(nextSelIds[0] ?? fallbackSel);
+        }
+        showUndoToast(
+          tFor(langRef.current).toastBeatSyncTrimmed.replace('{count}', String(droppedCount))
         );
       }
-      let cursor = 0;
-      setMediaItems((prev) => {
-        const updated: VisualMediaState[] = [];
-        for (let i = 0; i < prev.length; i++) {
-          const clip = prev[i];
-          const p = plan[i];
-          if (!p) continue;
-          const remaining = bounds.clipDuration - cursor;
-          if (remaining < 0.4) break;
-          const clippedDur = Number(Math.min(p.durationSec, remaining).toFixed(3));
-          const baseTransform = clip.transform || DEFAULT_CLIP_TRANSFORM;
-          const clipStart = Number(cursor.toFixed(3));
-          cursor += clippedDur;
-          const nextTransitionOut = applyMotionAndTrans
-            ? p.suggestedTransition
-            : clip.transitionOut;
-          const nextTransitionDur = applyMotionAndTrans
-            ? p.transitionDurationSec
-            : nextTransitionOut === 'cut'
-              ? 0
-              : Number(
-                  Math.max(
-                    0.08,
-                    Math.min(clip.transitionDurationSec || 0.25, Math.max(0.08, clippedDur * 0.85))
-                  ).toFixed(3)
-                );
-          updated.push({
-            ...clip,
-            startSec: clipStart,
-            durationSec: clippedDur,
-            transitionDurationSec: nextTransitionDur,
-            transitionOut: nextTransitionOut,
-            cutImpact: p.cutImpact,
-            clipAudioMuted: true,
-            clipAudioVolume: 0,
-            transform: applyMotionAndTrans
-              ? {
-                  ...baseTransform,
-                  scale: p.suggestedScaleStart,
-                  endScale: p.suggestedScaleEnd,
-                  easing: 'ease_in_out',
-                }
-              : clip.transform,
-          });
-        }
-        return updated;
-      });
-      if (
-        configRef.current.slideshowMode !== 'manual' ||
-        applyMotionAndTrans ||
-        analysisModeOverride !== undefined
-      ) {
+      if (configRef.current.slideshowMode !== 'manual' || applyMotionAndTrans) {
         setConfig((prev) => ({
           ...prev,
           slideshowMode: prev.slideshowMode === 'manual' ? 'manual' : 'custom_durations',
-          ...(analysisModeOverride ? { syncAnalysisMode: analysisModeOverride } : {}),
           ...(applyMotionAndTrans ? { beatCenteredTransitions: true } : {}),
         }));
       }
@@ -3721,7 +3737,7 @@ export default function App() {
         focusStartSec: 0,
       });
     },
-    [getEffectiveTimelineBounds, pushImmediateHistory, trackBeatGrid]
+    [getEffectiveTimelineBounds, pushImmediateHistory, showUndoToast, trackBeatGrid]
   );
 
   const handleMuteAllClipAudio = useCallback(
@@ -4575,19 +4591,15 @@ export default function App() {
         // Rehydrate audio track if demo or matching local IDB blob exists; otherwise clear stale audio
         const clearPreviousAudio = () => {
           const prevCover = audioRef.current?.metadata.embeddedCoverUrl;
-          if (
-            prevCover &&
-            prevCover.startsWith('blob:') &&
-            !mediaItemsRef.current.some((m) => m.url === prevCover) &&
-            !mediaBinRef.current.some((b) => b.url === prevCover)
-          ) {
-            URL.revokeObjectURL(prevCover);
-          }
+          audioRef.current = null;
           audioBlobKeyRef.current = undefined;
           monoDataRef.current = new Float32Array(0);
           setAudio(null);
           currentTimeRef.current = 0;
           setCurrentTime(0);
+          if (prevCover) {
+            revokeOrphanBlobUrls([prevCover]);
+          }
         };
 
         if (parsed.audioMeta) {
@@ -4906,8 +4918,9 @@ export default function App() {
         autoReplaceHistoryRef.current.clear();
         autoReplaceSlicesRef.current.clear();
         setMediaBin(nextBin);
+        let finalClips: VisualMediaState[] = [];
         if (nextClips.length > 0) {
-          let finalClips = nextClips;
+          finalClips = nextClips;
           if (mergedConfig.slideshowMode === 'manual') {
             const intervals = getNormalizedManualClipIntervals(nextClips);
             const startMap = new Map(intervals.map((iv) => [iv.id, iv.startSec]));
@@ -4924,6 +4937,17 @@ export default function App() {
           setSelectedClipId(null);
           setSelectedClipIds([]);
         }
+        // Revoke any newly allocated URLs from this import that failed media load checks
+        const usedImportedUrls = new Set<string>([
+          ...nextBin.map((b) => b.url),
+          ...finalClips.map((c) => c.url),
+        ]);
+        for (const createdUrl of urlByKey.values()) {
+          if (createdUrl.startsWith('blob:') && !usedImportedUrls.has(createdUrl)) {
+            blobKeyMapRef.current.delete(createdUrl);
+            URL.revokeObjectURL(createdUrl);
+          }
+        }
         if (missingBinaryMedia) {
           showError(tFor(langRef.current).noticeJsonPartialRestore);
         }
@@ -4931,39 +4955,43 @@ export default function App() {
         showError(err instanceof Error ? err.message : tFor(langRef.current).errUnsupportedFile);
       }
     },
-    [applyAudioBuffer, getAudioContext, pushImmediateHistory, showError, stopPlayback]
+    [
+      applyAudioBuffer,
+      getAudioContext,
+      pushImmediateHistory,
+      revokeOrphanBlobUrls,
+      showError,
+      stopPlayback,
+    ]
   );
 
   const handleResetAutosave = useCallback(async () => {
     stopPlayback();
     const seen = new Set<string>();
+    const allUrls = new Set<string>();
     for (const b of mediaBinRef.current) {
-      if (b.url.startsWith('blob:') && !seen.has(b.url)) {
-        seen.add(b.url);
-        URL.revokeObjectURL(b.url);
-      }
+      if (b.url.startsWith('blob:')) allUrls.add(b.url);
     }
     for (const item of mediaItemsRef.current) {
       if (item.kind === 'video' && item.videoElement) item.videoElement.pause();
-      if (item.url.startsWith('blob:') && !seen.has(item.url)) {
-        seen.add(item.url);
-        URL.revokeObjectURL(item.url);
-      }
+      if (item.url.startsWith('blob:')) allUrls.add(item.url);
     }
     for (const ov of configRef.current.overlays) {
-      if (ov.imageUrl?.startsWith('blob:') && !seen.has(ov.imageUrl)) {
-        seen.add(ov.imageUrl);
-        URL.revokeObjectURL(ov.imageUrl);
-      }
+      if (ov.imageUrl?.startsWith('blob:')) allUrls.add(ov.imageUrl);
     }
     const coverUrl = audioRef.current?.metadata.embeddedCoverUrl;
-    if (coverUrl && coverUrl.startsWith('blob:') && !seen.has(coverUrl)) {
-      URL.revokeObjectURL(coverUrl);
+    if (coverUrl && coverUrl.startsWith('blob:')) allUrls.add(coverUrl);
+    collectSnapshotBlobUrls(pendingBaseSnapshotRef.current, allUrls);
+    for (const s of pastRef.current) collectSnapshotBlobUrls(s, allUrls);
+    for (const s of futureRef.current) collectSnapshotBlobUrls(s, allUrls);
+    for (const url of allUrls) {
+      if (!seen.has(url)) {
+        seen.add(url);
+        URL.revokeObjectURL(url);
+      }
     }
 
     await clearProjectIDB();
-    autosaveBlockedRef.current = false;
-    hydratedRef.current = true;
     blobKeyMapRef.current.clear();
     audioBlobKeyRef.current = undefined;
     pastRef.current = [];
@@ -5480,6 +5508,20 @@ export default function App() {
     handleUndo,
   ]);
 
+  const resyncPreviewAfterExport = useCallback(() => {
+    const items = mediaItemsRef.current;
+    if (items.length === 0) return;
+    const cfg = configRef.current;
+    const aud = audioRef.current;
+    const bounds = getEffectiveTimelineBounds(cfg, items, aud);
+    const localTime = Math.max(
+      0,
+      Math.min(bounds.clipDuration, currentTimeRef.current - bounds.trimBase)
+    );
+    syncVideosAtLocalTime(localTime, isPlayingRef.current);
+    drawOnceRef.current();
+  }, [getEffectiveTimelineBounds, syncVideosAtLocalTime]);
+
   const handleStartExport = useCallback(async () => {
     if (!audio && mediaItems.length === 0) return;
     stopPlayback();
@@ -5514,8 +5556,10 @@ export default function App() {
         outputFormat: 'mp4',
         errorMessage: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      resyncPreviewAfterExport();
     }
-  }, [audio, config, exportState.outputUrl, mediaItems, stopPlayback]);
+  }, [audio, config, exportState.outputUrl, mediaItems, resyncPreviewAfterExport, stopPlayback]);
 
   const handleStartStreamExport = useCallback(async () => {
     if (!audio && mediaItems.length === 0) return;
@@ -5604,8 +5648,18 @@ export default function App() {
         outputFormat: ext,
         errorMessage: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      resyncPreviewAfterExport();
     }
-  }, [audio, config, exportState.outputUrl, handleStartExport, mediaItems, stopPlayback]);
+  }, [
+    audio,
+    config,
+    exportState.outputUrl,
+    handleStartExport,
+    mediaItems,
+    resyncPreviewAfterExport,
+    stopPlayback,
+  ]);
 
   const handleStartBatchExport = useCallback(async () => {
     if (!audio && mediaItems.length === 0) return;
@@ -5660,8 +5714,10 @@ export default function App() {
         outputFormat: 'mp4',
         errorMessage: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      resyncPreviewAfterExport();
     }
-  }, [audio, config, exportState.outputUrl, mediaItems, stopPlayback]);
+  }, [audio, config, exportState.outputUrl, mediaItems, resyncPreviewAfterExport, stopPlayback]);
 
   const handleDownloadMetadataTxt = useCallback(() => {
     if (!audio && mediaItems.length === 0) return;

@@ -18,16 +18,14 @@ import {
 import {
   analyzeAudioAtTime,
   buildMonoAudioData,
-  computeBeatCutsFromGrid,
-  computeBeatCutTimestamps,
   computeClipTimelineSegments,
   computeFadeEnvelope,
   createSmoothState,
   detectTrackBpmAndBeats,
   getTimelineSpanSec,
   resolveActiveSlideshowSlice,
-  resolveBeatCutPoints,
   resolveCalibratedBeatGrid,
+  resolveSlideshowBeatCuts,
 } from './audioAnalyzer';
 import { renderStudioFrame } from './canvasRenderer';
 
@@ -487,52 +485,47 @@ export async function exportStudioVideo(params: {
 
   const audioSampleRate = audio?.sampleRate || 48000;
   const monoData = audio ? buildMonoAudioData(audio.buffer) : new Float32Array(0);
-  const hasCalibratedGrid =
-    (effectiveConfig.beatGridMode ?? 'auto') !== 'auto' ||
-    Math.abs(effectiveConfig.beatOffsetSec ?? 0) > 0.005 ||
-    (effectiveConfig.beatDownbeatShift ?? 0) !== 0;
-  let autoCuts: number[] = [0];
-  if (audio && effectiveConfig.slideshowMode === 'beat_cut') {
-    if (hasCalibratedGrid) {
-      const rawGrid = detectTrackBpmAndBeats(
-        monoData,
-        audioSampleRate,
-        effectiveConfig.trimStart,
-        effectiveConfig.trimEnd,
-        effectiveConfig.beatSensitivity
-      );
-      const calibratedGrid = resolveCalibratedBeatGrid(rawGrid, clipDuration, {
-        mode: effectiveConfig.beatGridMode,
-        manualBpm: effectiveConfig.manualBpm,
-        offsetSec: effectiveConfig.beatOffsetSec,
-        downbeatShift: effectiveConfig.beatDownbeatShift,
-        monoData,
-        sampleRate: audioSampleRate,
-        trimStart: effectiveConfig.trimStart,
-        sensitivity: effectiveConfig.beatSensitivity,
-      });
-      autoCuts = computeBeatCutsFromGrid(
-        calibratedGrid,
-        clipDuration,
-        effectiveConfig.minBeatCutSec
-      );
-    } else {
-      autoCuts = computeBeatCutTimestamps(
-        monoData,
-        audioSampleRate,
-        effectiveConfig.trimStart,
-        effectiveConfig.trimEnd,
-        effectiveConfig.minBeatCutSec,
-        effectiveConfig.beatSensitivity
-      );
-    }
-  }
-  const beatCutTimestamps = resolveBeatCutPoints(
-    autoCuts,
-    effectiveConfig.manualBeatMarkers,
-    effectiveConfig.trimStart,
-    clipDuration
-  );
+  const calibratedGrid =
+    audio && effectiveConfig.slideshowMode === 'beat_cut' && mediaItems.length > 1
+      ? resolveCalibratedBeatGrid(
+          detectTrackBpmAndBeats(
+            monoData,
+            audioSampleRate,
+            effectiveConfig.trimStart,
+            effectiveConfig.trimEnd,
+            effectiveConfig.beatSensitivity
+          ),
+          clipDuration,
+          {
+            mode: effectiveConfig.beatGridMode,
+            manualBpm: effectiveConfig.manualBpm,
+            offsetSec: effectiveConfig.beatOffsetSec,
+            downbeatShift: effectiveConfig.beatDownbeatShift,
+            monoData,
+            sampleRate: audioSampleRate,
+            trimStart: effectiveConfig.trimStart,
+            sensitivity: effectiveConfig.beatSensitivity,
+          }
+        )
+      : { bpm: 120, beatSec: 0.5, beats: [] };
+  const beatCutTimestamps = resolveSlideshowBeatCuts({
+    hasAudio: Boolean(audio),
+    mediaCount: mediaItems.length,
+    slideshowMode: effectiveConfig.slideshowMode,
+    beatGrid: calibratedGrid,
+    monoData,
+    sampleRate: audioSampleRate,
+    trimStart: effectiveConfig.trimStart,
+    trimEnd: effectiveConfig.trimEnd,
+    trimBase: effectiveConfig.trimStart,
+    clipDuration,
+    minBeatCutSec: effectiveConfig.minBeatCutSec,
+    beatSensitivity: effectiveConfig.beatSensitivity,
+    beatGridMode: effectiveConfig.beatGridMode,
+    beatOffsetSec: effectiveConfig.beatOffsetSec,
+    beatDownbeatShift: effectiveConfig.beatDownbeatShift,
+    manualBeatMarkers: effectiveConfig.manualBeatMarkers,
+  });
   const channels = audio ? Math.min(2, audio.numberOfChannels) : 2;
 
   const profile = await probeBestWebCodecsProfile(

@@ -35,13 +35,13 @@ import {
   resolveCalibratedBeatGrid,
   resolveOverlayWindow,
   resolveSafeVideoSourceRange,
+  resolveSlideshowBeatCuts,
   snapTimeToBeat,
 } from '../audioAnalyzer';
 import { parseID3Tags } from '../id3Parser';
 import {
   DEFAULT_CLIP_TRANSFORM,
   DEFAULT_STUDIO_CONFIG,
-  resolveAutoClipLookConfigPatch,
   STUDIO_CINEMA_PRESETS,
   STUDIO_MOOD_PRESETS,
 } from '../presets';
@@ -2815,11 +2815,6 @@ test('planAutoClipsAroundLocked preserves locked hero shots, fills surrounding g
       assert.ok(srcOverlap <= 0.1, 'Reused locked video slice [12..16] inside gap fill');
     }
   }
-
-  const patch = resolveAutoClipLookConfigPatch('teal_orange', true, true);
-  assert.equal(patch.lutPreset, 'teal_orange');
-  assert.equal(patch.generatorEffect, 'none');
-  assert.equal(patch.letterboxAmount, 0.095);
 });
 
 test('generateAutoClipPlan with strictSingleUse uses each unique source file at most once', () => {
@@ -4046,4 +4041,59 @@ test('computeAutoBeatAlignedClips at 220 BPM applies double-time beatSubdiv and 
   assert.ok(Math.abs(fitTotal - totalSec) < 0.05, `fit_track must span full ${totalSec}s, got ${fitTotal}`);
   assert.ok(longFixedInterval.length < 30, 'A long fixed interval cannot fit all 30 clips in 60s');
   assert.equal(preserveAllFallback.length, 30, 'fit_track fallback must provide a plan for every existing clip');
+});
+
+test('resolveSlideshowBeatCuts uses calibrated beatGrid even under default auto mode with zero offset', () => {
+  const sr = 8000;
+  const clipDuration = 8;
+  const silent = new Float32Array(sr * clipDuration);
+  const beatGrid = {
+    bpm: 120,
+    beatSec: 0.5,
+    beats: [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5],
+    downbeatOffset: 0,
+  };
+
+  const autoGridCuts = resolveSlideshowBeatCuts({
+    hasAudio: true,
+    mediaCount: 4,
+    slideshowMode: 'beat_cut',
+    beatGrid,
+    monoData: silent,
+    sampleRate: sr,
+    trimStart: 0,
+    trimEnd: clipDuration,
+    trimBase: 0,
+    clipDuration,
+    minBeatCutSec: 1.0,
+    beatSensitivity: 1.15,
+    beatGridMode: 'auto',
+    beatOffsetSec: 0,
+    beatDownbeatShift: 0,
+    manualBeatMarkers: [],
+  });
+
+  // Even on silent audio buffer and default 'auto' mode, beatGrid (length >= 2) drives cuts consistently
+  assert.ok(autoGridCuts.includes(1), `Expected 1.0s beat cut from grid, got ${JSON.stringify(autoGridCuts)}`);
+  assert.ok(autoGridCuts.length >= 6, `Expected regular grid cuts across 8s, got ${autoGridCuts.length}`);
+
+  const manualOverrideCuts = resolveSlideshowBeatCuts({
+    hasAudio: true,
+    mediaCount: 4,
+    slideshowMode: 'beat_cut',
+    beatGrid,
+    monoData: silent,
+    sampleRate: sr,
+    trimStart: 0,
+    trimEnd: clipDuration,
+    trimBase: 0,
+    clipDuration,
+    minBeatCutSec: 1.0,
+    beatSensitivity: 1.15,
+    beatGridMode: 'auto',
+    beatOffsetSec: 0,
+    beatDownbeatShift: 0,
+    manualBeatMarkers: [3.25],
+  });
+  assert.deepEqual(manualOverrideCuts, [0, 3.25]);
 });

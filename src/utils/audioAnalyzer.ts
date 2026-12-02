@@ -10,8 +10,6 @@ import {
   VisualMediaState,
 } from '../types/studio';
 import { Radix2FFT } from './fft';
-import type { AutoClipLookId } from './presets';
-export type { AutoClipLookId } from './presets';
 
 const FFT_SIZE = 1024;
 const fftInstance = new Radix2FFT(FFT_SIZE);
@@ -2100,6 +2098,55 @@ export function computeBeatCutsFromGrid(
     }
   }
   return cuts;
+}
+
+/**
+ * Resolves deterministic beat_cut timestamps shared identically between preview and export.
+ */
+export function resolveSlideshowBeatCuts(params: {
+  hasAudio: boolean;
+  mediaCount: number;
+  slideshowMode: StudioConfig['slideshowMode'];
+  beatGrid: TrackBeatGrid;
+  monoData: Float32Array;
+  sampleRate: number;
+  trimStart: number;
+  trimEnd: number;
+  trimBase: number;
+  clipDuration: number;
+  minBeatCutSec: number;
+  beatSensitivity: number;
+  beatGridMode?: BeatGridMode;
+  beatOffsetSec?: number;
+  beatDownbeatShift?: number;
+  manualBeatMarkers: number[];
+}): number[] {
+  const hasCalibratedGrid =
+    (params.beatGridMode ?? 'auto') !== 'auto' ||
+    Math.abs(params.beatOffsetSec ?? 0) > 0.005 ||
+    (params.beatDownbeatShift ?? 0) !== 0;
+
+  let autoCuts: number[] = [0];
+  if (params.hasAudio && params.slideshowMode === 'beat_cut' && params.mediaCount > 1) {
+    autoCuts =
+      hasCalibratedGrid || params.beatGrid.beats.length >= 2
+        ? computeBeatCutsFromGrid(params.beatGrid, params.clipDuration, params.minBeatCutSec)
+        : computeBeatCutTimestamps(
+            params.monoData,
+            params.sampleRate,
+            params.trimStart,
+            params.trimEnd,
+            params.minBeatCutSec,
+            params.beatSensitivity
+          );
+  }
+
+  return resolveBeatCutPoints(
+    autoCuts,
+    params.manualBeatMarkers,
+    params.trimBase,
+    params.clipDuration
+  );
 }
 
 export interface BeatAlignedClipPlan {
