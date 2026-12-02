@@ -19,7 +19,7 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "node -e \"for (const p of ['dist', 'server.js']) require('node:fs').rmSync(p, { recursive: true, force: true })\"",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "test": "node --import tsx --test src/utils/__tests__/studioLogic.test.ts"

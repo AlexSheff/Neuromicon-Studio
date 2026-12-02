@@ -2134,40 +2134,31 @@ export function computeAutoBeatAlignedClips(
   const beatSubdiv = beatSec < 0.385 ? 2 : 1;
   const syncMode: SyncAnalysisMode = options?.syncAnalysisMode ?? 'energy_arrangement';
   const dynamics = Math.max(0, Math.min(1, options?.arrangementDynamics ?? 0.7));
-  const rhythmicTransitions: SlideTransitionType[] = [
-    'cut',
-    'cut',
-    'crossfade',
-    'cut',
-    'slide',
-    'wipe_right',
-  ];
 
   const makeMotionAndTrans = (
-    idx: number,
     dur: number,
     impact = 0.5,
     section: MusicalSectionType = 'verse',
     vocalProm = 0.35
   ): BeatAlignedClipPlan => {
     let tr: SlideTransitionType;
+    const isCalm = section === 'intro' || section === 'beatless' || section === 'outro';
     if (syncMode === 'grid_only') {
-      tr = rhythmicTransitions[idx % rhythmicTransitions.length];
+      tr = 'cut';
+    } else if (impact >= 0.88 && dur >= 1.8 && !isCalm) {
+      tr = 'zoom_cross';
     } else if (impact >= 0.7 || section === 'drop') {
-      tr = idx % 4 === 2 && dur >= 1.1 ? 'zoom_cross' : 'cut';
+      tr = 'cut';
     } else if (
-      section === 'intro' ||
-      section === 'beatless' ||
-      section === 'outro' ||
+      isCalm ||
       (vocalProm >= 0.58 && impact < 0.55)
     ) {
       tr = 'crossfade';
     } else {
-      tr = impact >= 0.56 ? (idx % 3 === 1 ? 'zoom_cross' : 'cut') : rhythmicTransitions[idx % rhythmicTransitions.length];
+      tr = impact >= 0.56 ? 'cut' : 'crossfade';
     }
 
     const isDissolve = tr === 'crossfade';
-    const isCalm = section === 'intro' || section === 'beatless' || section === 'outro';
     const idealTrans =
       tr === 'cut'
         ? 0
@@ -2262,7 +2253,7 @@ export function computeAutoBeatAlignedClips(
           ? 0.8
           : 0.5;
       const vocalProm = fixedStructure?.vocalPresence?.[startBeatIdx] ?? 0.35;
-      plans.push(makeMotionAndTrans(i, Math.min(d, remaining), impact, sec, vocalProm));
+      plans.push(makeMotionAndTrans(Math.min(d, remaining), impact, sec, vocalProm));
       cursor = Number((cursor + Math.min(d, remaining)).toFixed(3));
     }
     return plans;
@@ -2399,7 +2390,7 @@ export function computeAutoBeatAlignedClips(
       const endNovelty = structure?.structuralNovelty?.[bEnd] ?? 0.3;
       const impact = Math.max(endStrength, endNovelty * 0.85);
       const vocalProm = structure?.vocalPresence?.[bStart] ?? 0.35;
-      return makeMotionAndTrans(i, rawDur, impact, sec, vocalProm);
+      return makeMotionAndTrans(rawDur, impact, sec, vocalProm);
     });
   }
 
@@ -2414,7 +2405,7 @@ export function computeAutoBeatAlignedClips(
     if (remaining < 0.4) break;
     const isLast = i === clipCount - 1;
     const d = isLast ? Math.min(30, remaining) : Math.min(quantizedDur, remaining);
-    plans.push(makeMotionAndTrans(i, d));
+    plans.push(makeMotionAndTrans(d));
     remaining = Number((remaining - d).toFixed(3));
   }
   return plans;
@@ -4141,6 +4132,7 @@ export function generateAutoClipPlan(
     excludeEdgeSec?: number;
     excludeUsedUrls?: Set<string>;
     excludeVideoRangesByUrl?: Map<string, Array<[number, number]>>;
+    excludeUsedContentKeys?: Set<string>;
     preferAvoidUrls?: Set<string>;
     preferAvoidVideoRangesByUrl?: Map<string, Array<[number, number]>>;
     fillToTargetEnd?: boolean;
@@ -4240,6 +4232,7 @@ export function generateAutoClipPlan(
   for (const b of binItems) {
     urlToKey.set(b.url, getAssetContentKey(b));
   }
+  const excludedSourceKeys = new Set(options.excludeUsedContentKeys ?? []);
   const excludedImgKeys = new Set<string>();
   if (options.excludeUsedUrls) {
     for (const u of options.excludeUsedUrls) {
@@ -4324,6 +4317,10 @@ export function generateAutoClipPlan(
     usedImageKeys.clear();
     if (respectExclusions) {
       for (const k of excludedImgKeys) usedImageKeys.add(k);
+      for (const k of excludedSourceKeys) usedImageKeys.add(k);
+      for (const k of [...excludedImgKeys, ...excludedSourceKeys]) {
+        usageCountByKey.set(k, Math.max(1, usageCountByKey.get(k) ?? 0));
+      }
     }
     const baseIntervalsByKey = new Map<string, Array<[number, number]>>();
     const assets: PoolAsset[] = [];
@@ -5425,6 +5422,8 @@ export function generateAutoClipPlan(
     preferTrimmedSlice: boolean,
     sequentialCursor: boolean
   ): boolean => {
+    if (excludedSourceKeys.has(entry.contentKey)) return false;
+    if (strictSingleUse && (usageCountByKey.get(entry.contentKey) ?? 0) > 0) return false;
     if (entry.kind === 'image') return !usedImageKeys.has(entry.contentKey);
     if (!isTrimmedOk(entry, dur, preferTrimmedSlice)) return false;
     const mediaNeed = dur * entry.rate;
@@ -5447,6 +5446,8 @@ export function generateAutoClipPlan(
   const hasAnyUnusedFootage = (minVideoSpan = splitFloor, excludeContentKey?: string | null): boolean => {
     for (const entry of pool) {
       if (excludeContentKey && entry.contentKey === excludeContentKey) continue;
+      if (excludedSourceKeys.has(entry.contentKey)) continue;
+      if (strictSingleUse && (usageCountByKey.get(entry.contentKey) ?? 0) > 0) continue;
       if (entry.kind === 'image') {
         if (!usedImageKeys.has(entry.contentKey)) return true;
       } else {
@@ -6210,6 +6211,8 @@ export function generateAutoClipPlan(
       if (matchedIdx < 0) {
         const hasNonAdjUnused = pool.some(
           (e) =>
+            !excludedSourceKeys.has(e.contentKey) &&
+            (!strictSingleUse || (usageCountByKey.get(e.contentKey) ?? 0) === 0) &&
             (!avoidAdjacentRepeat || uniqueKeyCount <= 1 || e.contentKey !== lastContentKey) &&
             (e.kind === 'image'
               ? !usedImageKeys.has(e.contentKey)
@@ -6563,6 +6566,7 @@ export function generateAutoClipPlan(
       for (const v of poolVideos) {
         if (seenKeys.has(v.contentKey)) continue;
         seenKeys.add(v.contentKey);
+        if (excludedSourceKeys.has(v.contentKey)) continue;
         const prim = freeRangesByKey.get(v.contentKey) ?? [];
         for (const [a, b] of prim) remVid += Math.max(0, b - a) / v.rate;
         if (!secondaryEdgesUnlocked) {
@@ -6606,6 +6610,21 @@ export function generateAutoClipPlan(
         activeVideoKeysCount,
       };
       let eligible = filterByMixedPriority(rawEligible, slot, false, mixCtx);
+
+      // Distribute the one-shot video pool through the arrangement instead of consuming all video sources early.
+      if (strictSingleUse && hasMixedPool && excludedSourceKeys.size === 0) {
+        const uniqueVideoKeys = new Set(poolVideos.map((video) => video.contentKey));
+        const usedVideoKeys = [...uniqueVideoKeys].filter((key) => (usageCountByKey.get(key) ?? 0) > 0).length;
+        const expectedVideoKeys = uniqueVideoKeys.size * Math.min(1, slot.startSec / Math.max(1, targetLimit));
+        const fittingVideos = rawEligible.filter((entry) => entry.kind === 'video');
+        const fittingPhotos = rawEligible.filter((entry) => entry.kind === 'image');
+        if (usedVideoKeys > expectedVideoKeys + 0.05 && fittingPhotos.length > 0) {
+          eligible = fittingPhotos;
+        } else if (expectedVideoKeys > usedVideoKeys + 0.75 && fittingVideos.length > 0) {
+          eligible = fittingVideos;
+        }
+
+      }
 
       // Showcase unused photos on crisp punch cuts proportionally across the track without 3.27 <-> 1.09 ping-pong
       // and never re-carve an already carved leftSlot into a photo-punch wall.
@@ -7521,6 +7540,7 @@ export function planAutoClipsAroundLocked(
     hasAudio?: boolean;
     monoData?: Float32Array;
     sampleRate?: number;
+    excludeUsedContentKeys?: Set<string>;
     preferAvoidUrls?: Set<string>;
     preferAvoidVideoRangesByUrl?: Map<string, Array<[number, number]>>;
   } = {}
@@ -7584,6 +7604,7 @@ export function planAutoClipsAroundLocked(
         hasAudio: Boolean(options.hasAudio),
         monoData: options.monoData,
         sampleRate: options.sampleRate,
+        excludeUsedContentKeys: options.excludeUsedContentKeys,
         syncAnalysisMode: autoCfg.syncAnalysisMode,
         arrangementDynamics: autoCfg.arrangementDynamics,
         variationSeed: autoCfg.variationSeed,
@@ -7594,7 +7615,9 @@ export function planAutoClipsAroundLocked(
 
   const usedUrls = new Set<string>();
   const usedVideoRanges = new Map<string, Array<[number, number]>>();
+  const usedContentKeys = new Set(options.excludeUsedContentKeys ?? []);
   for (const lc of lockedClips) {
+    usedContentKeys.add(getMediaContentSignature(lc));
     if (!lc.url) continue;
     if (lc.kind === 'image') {
       usedUrls.add(lc.url);
@@ -7654,6 +7677,7 @@ export function planAutoClipsAroundLocked(
         shuffleOrder: autoCfg.shuffleOrder,
         excludeEdgeSec: autoCfg.excludeEdgeSec ?? 5,
         excludeUsedUrls: usedUrls,
+        excludeUsedContentKeys: autoCfg.allowReuseWhenExhausted ? undefined : usedContentKeys,
         excludeVideoRangesByUrl: usedVideoRanges,
         preferAvoidUrls: options.preferAvoidUrls,
         preferAvoidVideoRangesByUrl: options.preferAvoidVideoRangesByUrl,
@@ -7671,6 +7695,7 @@ export function planAutoClipsAroundLocked(
       allPlacements.push(p);
       const asset = binById.get(p.binItemId);
       if (!asset?.url) continue;
+      usedContentKeys.add(getMediaContentSignature(asset));
       if (asset.kind === 'image') {
         usedUrls.add(asset.url);
       } else {
@@ -7685,7 +7710,6 @@ export function planAutoClipsAroundLocked(
   allPlacements.sort((a, b) => a.startSec - b.startSec);
   return { lockedClips, placements: allPlacements };
 }
-
 
 
 

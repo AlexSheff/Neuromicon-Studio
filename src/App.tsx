@@ -21,6 +21,7 @@ import {
   OverlayLayer,
   SlideTransitionType,
   StudioConfig,
+  SyncAnalysisMode,
   SubtitleCue,
   TimelineGeneratorOverlay,
   TrimPresetId,
@@ -78,6 +79,7 @@ import {
   pruneOrphanedBlobs,
   saveBlobToIDB,
   saveProjectToIDB,
+  UnsupportedProjectSchemaError,
   SerializedProject,
   serializeStudioState,
 } from './utils/projectStorage';
@@ -323,6 +325,7 @@ export default function App() {
 
   // Persistence & History Refs
   const hydratedRef = useRef(false);
+  const autosaveBlockedRef = useRef(false);
   const blobKeyMapRef = useRef<Map<string, string>>(new Map());
   const audioBlobKeyRef = useRef<string | undefined>(undefined);
   const priorGenAvoidUrlsRef = useRef<Set<string>>(new Set());
@@ -1971,8 +1974,17 @@ export default function App() {
             setSelectedClipId(finalClips[0].id);
           }
         }
-      } catch {
-        // Ignore IDB hydration errors cleanly
+      } catch (err) {
+        // Never overwrite a project that could not be read or fully restored.
+        autosaveBlockedRef.current = true;
+        setSaveStatus('error');
+        const message =
+          err instanceof UnsupportedProjectSchemaError
+            ? `Saved project schema ${err.version} is newer than this app supports. Update the app or reset the project before continuing.`
+            : err instanceof Error
+              ? `Project restore failed; autosave is paused to protect the saved data. ${err.message}`
+              : 'Project restore failed; autosave is paused to protect the saved data.';
+        showError(message);
       } finally {
         if (!cancelled) {
           hydratedRef.current = true;
@@ -1983,11 +1995,11 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [getAudioContext]);
+  }, [getAudioContext, showError]);
 
   // Debounced IndexedDB autosave + orphan blob pruning
   useEffect(() => {
-    if (!hydratedRef.current) return;
+    if (!hydratedRef.current || autosaveBlockedRef.current) return;
     if (autosaveTimerRef.current !== null) {
       window.clearTimeout(autosaveTimerRef.current);
     }
@@ -2416,6 +2428,7 @@ export default function App() {
 
       const excludeUsedUrls = new Set<string>();
       const excludeVideoRangesByUrl = new Map<string, Array<[number, number]>>();
+      const excludeUsedContentKeys = new Set<string>();
       const preferAvoidUrls = new Set<string>();
       const preferAvoidVideoRangesByUrl = new Map<string, Array<[number, number]>>();
       const validBinUrls = new Set(binList.map((b) => b.url).filter(Boolean));
@@ -2430,6 +2443,7 @@ export default function App() {
         }
         for (const c of normalizedPrev) {
           if (!c.url) continue;
+          if (validBinUrls.has(c.url)) excludeUsedContentKeys.add(getMediaContentSignature(c));
           if (c.kind === 'image') {
             excludeUsedUrls.add(c.url);
           } else if (c.kind === 'video') {
@@ -2524,6 +2538,8 @@ export default function App() {
             excludeEdgeSec: effectiveSyncCfg.excludeEdgeSec ?? 5,
             excludeUsedUrls: isAppend ? excludeUsedUrls : undefined,
             excludeVideoRangesByUrl: isAppend ? excludeVideoRangesByUrl : undefined,
+            excludeUsedContentKeys:
+              isAppend && !effectiveSyncCfg.allowReuseWhenExhausted ? excludeUsedContentKeys : undefined,
             preferAvoidUrls: !isAppend ? preferAvoidUrls : undefined,
             preferAvoidVideoRangesByUrl: !isAppend ? preferAvoidVideoRangesByUrl : undefined,
             fillToTargetEnd: Boolean(aud),
@@ -3600,14 +3616,22 @@ export default function App() {
   }, [config.trimEnd, config.trimStart, pushImmediateHistory]);
 
   const handleAutoBeatSyncClips = useCallback(
-    (mode: BeatSyncMode = 'fit_track', applyMotionAndTrans = false) => {
+    (
+      mode: BeatSyncMode = 'fit_track',
+      applyMotionAndTrans = false,
+      analysisModeOverride?: SyncAnalysisMode
+    ) => {
       const items = mediaItemsRef.current;
       const aud = audioRef.current;
       if (!aud || items.length === 0) return;
       pushImmediateHistory();
       const cfg = configRef.current;
       const bounds = getEffectiveTimelineBounds(cfg, items, aud);
-      const plan = computeAutoBeatAlignedClips(
+      const planOptions = {
+        syncAnalysisMode: analysisModeOverride ?? cfg.syncAnalysisMode ?? 'energy_arrangement',
+        arrangementDynamics: cfg.arrangementDynamics ?? 0.7,
+      };
+      let plan = computeAutoBeatAlignedClips(
         items.length,
         bounds.clipDuration,
         trackBeatGrid,
@@ -3616,11 +3640,22 @@ export default function App() {
         mode,
         monoDataRef.current,
         aud.sampleRate,
-        {
-          syncAnalysisMode: cfg.syncAnalysisMode ?? 'energy_arrangement',
-          arrangementDynamics: cfg.arrangementDynamics ?? 0.7,
-        }
+        planOptions
       );
+      // A fixed beat interval can run out before all existing clips fit. Never silently drop media.
+      if (plan.length < items.length && mode !== 'fit_track') {
+        plan = computeAutoBeatAlignedClips(
+          items.length,
+          bounds.clipDuration,
+          trackBeatGrid,
+          cfg.manualBeatMarkers,
+          bounds.trimBase,
+          'fit_track',
+          monoDataRef.current,
+          aud.sampleRate,
+          planOptions
+        );
+      }
       let cursor = 0;
       setMediaItems((prev) => {
         const updated: VisualMediaState[] = [];
@@ -3668,10 +3703,15 @@ export default function App() {
         }
         return updated;
       });
-      if (configRef.current.slideshowMode !== 'manual' || applyMotionAndTrans) {
+      if (
+        configRef.current.slideshowMode !== 'manual' ||
+        applyMotionAndTrans ||
+        analysisModeOverride !== undefined
+      ) {
         setConfig((prev) => ({
           ...prev,
           slideshowMode: prev.slideshowMode === 'manual' ? 'manual' : 'custom_durations',
+          ...(analysisModeOverride ? { syncAnalysisMode: analysisModeOverride } : {}),
           ...(applyMotionAndTrans ? { beatCenteredTransitions: true } : {}),
         }));
       }
@@ -4922,6 +4962,8 @@ export default function App() {
     }
 
     await clearProjectIDB();
+    autosaveBlockedRef.current = false;
+    hydratedRef.current = true;
     blobKeyMapRef.current.clear();
     audioBlobKeyRef.current = undefined;
     pastRef.current = [];

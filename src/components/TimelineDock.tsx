@@ -125,7 +125,11 @@ interface TimelineDockProps {
   onAddBeatMarker: () => void;
   onToggleBeatMarkerAt: (absSec: number) => void;
   onClearBeatMarkers: () => void;
-  onAutoBeatSyncClips: (mode?: BeatSyncMode, applyMotionAndTrans?: boolean) => void;
+  onAutoBeatSyncClips: (
+    mode?: BeatSyncMode,
+    applyMotionAndTrans?: boolean,
+    analysisModeOverride?: SyncAnalysisMode
+  ) => void;
   trackBpm: number;
   beatGridPoints: number[];
   beatDownbeatOffset?: number;
@@ -1375,7 +1379,9 @@ export function TimelineDock({
             <div ref={beatSyncBtnRef} className="inline-flex rounded border border-amber-500/55 bg-amber-500/15 overflow-hidden">
               <button
                 type="button"
-                onClick={() => onAutoBeatSyncClips('fit_track', beatSyncMotion)}
+                onClick={() =>
+                  onAutoBeatSyncClips('fit_track', beatSyncMotion, 'energy_arrangement')
+                }
                 disabled={mediaItems.length === 0}
                 title={t.autoBeatSyncHint}
                 className="inline-flex items-center gap-1 px-2 py-1 hover:bg-amber-500/25 disabled:opacity-35 text-[11px] font-semibold text-amber-300 cursor-pointer transition-colors whitespace-nowrap"
@@ -3282,6 +3288,9 @@ export function TimelineDock({
                 </button>
               ))}
             </div>
+            <p className="px-1 text-[9px] leading-tight text-gray-500">
+              {t.beatSyncOverflowHint}
+            </p>
 
             {onUpdateConfig && (
               <div className="space-y-1.5 pt-1 border-t border-[#262B38]">
@@ -3312,6 +3321,11 @@ export function TimelineDock({
                     );
                   })}
                 </div>
+                <p className="px-1 text-[9px] leading-tight text-gray-500">
+                  {(config.syncAnalysisMode ?? 'energy_arrangement') === 'energy_arrangement'
+                    ? t.syncModeEnergyHint
+                    : t.syncModeGridHint}
+                </p>
                 {(config.syncAnalysisMode ?? 'energy_arrangement') === 'energy_arrangement' && (
                   <label className="block space-y-0.5">
                     <div className="flex justify-between text-[9.5px] text-gray-400">

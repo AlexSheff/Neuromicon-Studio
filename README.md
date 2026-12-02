@@ -69,7 +69,7 @@ See [IMPROVEMENTS.md](IMPROVEMENTS.md) for detailed architecture and iteration n
 - A modern Chromium-based browser (Chrome, Edge, Brave) for hardware/software WebCodecs MP4 export & File System Access streaming (Safari/Firefox use software soft-blur and WebM/`MediaRecorder` fallbacks as needed)
 
 ### Optional Environment Variables
-- `VITE_GITHUB_URL` — Custom GitHub repository URL for the top-bar GitHub link (defaults automatically on `*.github.io` hosts).
+- `VITE_GITHUB_URL` — Optional custom URL for the top-bar GitHub link; defaults to [AlexSheff/Neuromicon-Studio](https://github.com/AlexSheff/Neuromicon-Studio) and resolves automatically on `*.github.io` hosts.
 - `VITE_DONATE_URL` — Optional custom donation link overriding the default TopBar support URL.
 
 ### Command Line

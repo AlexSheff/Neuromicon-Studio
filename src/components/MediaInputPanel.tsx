@@ -56,6 +56,7 @@ import {
   computeTapTempoBpm,
   DEFAULT_AUTO_CLIP_CONFIG,
   getDefaultBoundsForAutoClipRhythm,
+  getMediaContentSignature,
   getNormalizedManualClipIntervals,
   getTimelineSpanSec,
   MusicalSectionType,
@@ -367,6 +368,18 @@ export function MediaInputPanel({
   const previewAsset = previewBinId
     ? mediaBin.find((b) => b.id === previewBinId) || null
     : null;
+  const mediaUsageStats = useMemo(() => {
+    const sourceKeys = new Set(mediaBin.map((asset) => getMediaContentSignature(asset)));
+    const placementsBySource = new Map<string, number>();
+    for (const clip of mediaItems) {
+      if (clip.kind !== 'image' && clip.kind !== 'video') continue;
+      const key = getMediaContentSignature(clip);
+      if (sourceKeys.has(key)) placementsBySource.set(key, (placementsBySource.get(key) ?? 0) + 1);
+    }
+    const used = placementsBySource.size;
+    const extraUses = [...placementsBySource.values()].reduce((sum, count) => sum + Math.max(0, count - 1), 0);
+    return { total: sourceKeys.size, used, extraUses, unused: Math.max(0, sourceKeys.size - used) };
+  }, [mediaBin, mediaItems]);
 
   const timelineClipsByUrl = useMemo(() => {
     const map = new Map<string, VisualMediaState[]>();
@@ -951,6 +964,14 @@ export function MediaInputPanel({
                   </div>
                 )}
               </div>
+
+              {mediaBin.length > 0 && (
+                <p className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-gray-400" aria-live="polite">
+                  <span>{mediaUsageStats.used}/{mediaUsageStats.total} {t.autoClipSourcesUsed}</span>
+                  <span>· {mediaUsageStats.extraUses} {t.autoClipExtraUses}</span>
+                  <span>· {mediaUsageStats.unused} {t.autoClipUnusedSources}</span>
+                </p>
+              )}
 
               {audio?.metadata.embeddedCoverUrl && (
                 <button

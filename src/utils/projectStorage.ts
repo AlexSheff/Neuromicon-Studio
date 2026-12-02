@@ -78,6 +78,13 @@ export interface StorageWriteResult {
   error?: string;
 }
 
+export class UnsupportedProjectSchemaError extends Error {
+  constructor(readonly version: number) {
+    super(`Autosaved project schema ${version} is newer than supported schema ${PROJECT_SCHEMA_VERSION}.`);
+    this.name = 'UnsupportedProjectSchemaError';
+  }
+}
+
 function safeCloseDB(db: IDBDatabase | null | undefined): void {
   if (!db) return;
   try {
@@ -172,7 +179,12 @@ export async function saveProjectToIDB(project: SerializedProject): Promise<Stor
 export function isSupportedProjectRecord(record: unknown): record is SerializedProject {
   if (!record || typeof record !== 'object') return false;
   const candidate = record as Partial<SerializedProject>;
-  if (typeof candidate.version !== 'number' || candidate.version < 2) {
+  if (
+    typeof candidate.version !== 'number' ||
+    !Number.isInteger(candidate.version) ||
+    candidate.version < 2 ||
+    candidate.version > PROJECT_SCHEMA_VERSION
+  ) {
     return false;
   }
   if (!candidate.config || typeof candidate.config !== 'object') {
@@ -181,19 +193,49 @@ export function isSupportedProjectRecord(record: unknown): record is SerializedP
   if (!Array.isArray(candidate.clips)) {
     return false;
   }
+  const config = candidate.config as Partial<StudioConfig>;
+  if (
+    (config.overlays !== undefined && !Array.isArray(config.overlays)) ||
+    (config.fxOverlays !== undefined && !Array.isArray(config.fxOverlays)) ||
+    (config.subtitles !== undefined && !Array.isArray(config.subtitles)) ||
+    (candidate.mediaBin !== undefined && !Array.isArray(candidate.mediaBin))
+  ) {
+    return false;
+  }
+  if (
+    !candidate.clips.every((clip) => {
+      if (!clip || typeof clip !== 'object') return false;
+      const item = clip as Partial<SerializedClip>;
+      return (
+        typeof item.id === 'string' &&
+        (item.kind === 'image' || item.kind === 'video' || item.kind === 'generator') &&
+        typeof item.durationSec === 'number' &&
+        Number.isFinite(item.durationSec) &&
+        item.durationSec > 0
+      );
+    })
+  ) {
+    return false;
+  }
   return true;
 }
 
 export async function loadProjectFromIDB(): Promise<SerializedProject | undefined> {
-  try {
-    const raw = await idbGet<unknown>(STORE_PROJECT, PROJECT_KEY);
-    if (!isSupportedProjectRecord(raw)) {
-      return undefined;
-    }
-    return raw;
-  } catch {
-    return undefined;
+  const raw = await idbGet<unknown>(STORE_PROJECT, PROJECT_KEY);
+  if (raw === undefined) return undefined;
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    'version' in raw &&
+    typeof (raw as { version?: unknown }).version === 'number' &&
+    (raw as { version: number }).version > PROJECT_SCHEMA_VERSION
+  ) {
+    throw new UnsupportedProjectSchemaError((raw as { version: number }).version);
   }
+  if (!isSupportedProjectRecord(raw)) {
+    throw new Error('Saved project record is malformed; autosave is paused to protect the stored data.');
+  }
+  return raw;
 }
 
 export async function pruneOrphanedBlobs(activeKeys: Set<string>): Promise<void> {

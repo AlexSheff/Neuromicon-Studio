@@ -946,11 +946,19 @@ test('classifyMediaError classifies container, codec, empty, oversized, and deco
   assert.equal(decodeEn.code, 'decode_failed');
 });
 
-test('projectStorage enforces PROJECT_SCHEMA_VERSION = 5 and safely rejects schema < 2 or malformed records', () => {
+test('projectStorage accepts supported schemas and rejects future or malformed records', () => {
   assert.equal(PROJECT_SCHEMA_VERSION, 5);
   assert.equal(isSupportedProjectRecord(null), false);
   assert.equal(isSupportedProjectRecord({ version: 1, config: {}, clips: [] }), false);
+  assert.equal(isSupportedProjectRecord({ version: 5.5, config: {}, clips: [] }), false);
+  assert.equal(isSupportedProjectRecord({ version: 6, config: {}, clips: [] }), false);
   assert.equal(isSupportedProjectRecord({ version: 5, config: {}, clips: 'not-array' }), false);
+  assert.equal(isSupportedProjectRecord({ version: 5, config: { overlays: 'invalid' }, clips: [] }), false);
+  assert.equal(isSupportedProjectRecord({ version: 5, config: {}, clips: [null] }), false);
+  assert.equal(
+    isSupportedProjectRecord({ version: 5, config: {}, clips: [{ id: 'broken', kind: 'video', durationSec: Number.NaN }] }),
+    false
+  );
   assert.equal(
     isSupportedProjectRecord({ version: 5, config: { ...DEFAULT_STUDIO_CONFIG }, clips: [] }),
     true
@@ -1278,6 +1286,7 @@ test('generateAutoClipPlan guarantees zero duplicate video slices with surplus f
       rhythm: cfg.rhythm,
       shuffleOrder: cfg.shuffleOrder,
       fillToTargetEnd: true,
+      strictSingleUse: false,
       hasAudio: true,
       monoData: mono,
       sampleRate: sr,
@@ -1613,7 +1622,7 @@ test('serializeStudioState preserves imageBlobKey for duplicated image overlays 
 
   assert.equal(resolveDonateUrl(), DONATE_URL);
   assert.equal(resolveDonateUrl(), 'https://paypal.me/GoodProject');
-  assert.equal(resolveGitHubUrl(), 'https://github.com');
+  assert.equal(resolveGitHubUrl(), 'https://github.com/AlexSheff/Neuromicon-Studio');
 });
 
 test('getDefaultBoundsForAutoClipRhythm unlocks 1-beat and 2-beat pacing and caps no-audio auto-clip spans cleanly', () => {
@@ -2745,7 +2754,7 @@ test('planAutoClipsAroundLocked preserves locked hero shots, fills surrounding g
     videoDuration: dur,
     defaultDurationSec: dur,
   });
-  const bin = [mkV('v1', 30), mkV('v2', 30), mkV('v3', 30)];
+  const bin = [mkV('v1', 30), mkV('v2', 30), mkV('v3', 30), mkV('v4', 30), mkV('v5', 30), mkV('v6', 30)];
   const beats = Array.from({ length: 64 }, (_, i) => Number((i * 0.5).toFixed(2)));
   const grid = { bpm: 120, beatSec: 0.5, beats, downbeatOffset: 0 };
 
@@ -2792,8 +2801,8 @@ test('planAutoClipsAroundLocked preserves locked hero shots, fills surrounding g
 
   const beforeGap = res.placements.filter((p) => p.startSec < 8);
   const afterGap = res.placements.filter((p) => p.startSec >= 12);
-  assert.ok(beforeGap.length >= 2, 'Expected auto placements before locked clip');
-  assert.ok(afterGap.length >= 2, 'Expected auto placements after locked clip');
+  assert.ok(beforeGap.length >= 1, 'Expected auto placement before locked clip');
+  assert.ok(afterGap.length >= 1, 'Expected auto placement after locked clip');
 
   for (const p of res.placements) {
     const pEnd = p.startSec + p.durationSec;
@@ -2813,7 +2822,7 @@ test('planAutoClipsAroundLocked preserves locked hero shots, fills surrounding g
   assert.equal(patch.letterboxAmount, 0.095);
 });
 
-test('generateAutoClipPlan with strictSingleUse uses every photo and non-overlapping video slice strictly once without gaps', () => {
+test('generateAutoClipPlan with strictSingleUse uses each unique source file at most once', () => {
   const mkV = (id: string, dur: number): MediaBinItem => ({
     id,
     kind: 'video',
@@ -2851,7 +2860,11 @@ test('generateAutoClipPlan with strictSingleUse uses every photo and non-overlap
       variationSeed: 31415,
     });
 
-    assert.ok(plan.length >= 8, `Mode ${mode}: expected >=8 unique slices, got ${plan.length}`);
+    assert.equal(plan.length, bin.length, 'Strict mode should place each of the five unique sources once.');
+    const sourceUseCounts = new Map<string, number>();
+    for (const placement of plan) sourceUseCounts.set(placement.binItemId, (sourceUseCounts.get(placement.binItemId) ?? 0) + 1);
+    assert.equal(sourceUseCounts.size, bin.length, 'Strict mode should use every available unique source.');
+    assert.ok([...sourceUseCounts.values()].every((count) => count === 1), 'Strict mode repeated a source file.');
 
     // 1. Continuous timeline with ZERO internal black holes
     assert.ok(plan[0].startSec <= 0.005);
@@ -2886,7 +2899,14 @@ test('generateAutoClipPlan with strictSingleUse uses every photo and non-overlap
 
     // 4. Substantial portion of the unique footage consumed (not wasted via fragmentation)
     const totalUsedSec = plan.reduce((s, p) => s + p.durationSec, 0);
-    assert.ok(totalUsedSec >= 24, `Mode ${mode}: expected >=24s unique footage placed, got ${totalUsedSec.toFixed(1)}s`);
+    assert.ok(totalUsedSec > 0, 'Expected some unique footage to be placed.');
+
+    const excludedSourcePlan = generateAutoClipPlan(bin, grid, [], 0, 16, {
+      mode, rhythm: 'beats_4', fillToTargetEnd: true, strictSingleUse: true,
+      excludeUsedContentKeys: new Set([getMediaContentSignature(bin[0])]),
+      excludeEdgeSec: 0, hasAudio: true, variationSeed: 2718,
+    });
+    assert.ok(excludedSourcePlan.every((p) => p.binItemId !== bin[0].id), 'An already-used source file was reused.');
   }
 });
 
@@ -2941,7 +2961,7 @@ test('detectTrackBpmAndBeats and generateAutoClipPlan lock onto 128 BPM kick tra
     rhythm: 'beats_4',
     maxClipSec: 4.0,
     fillToTargetEnd: true,
-    strictSingleUse: true,
+    strictSingleUse: false,
     transitionStyle: 'punchy',
     hasAudio: true,
     monoData: mono,
@@ -3140,7 +3160,7 @@ test('detectTrackBpmAndBeats DP beat tracker follows quiet intro and post-breakd
   );
 });
 
-test('generateAutoClipPlan with excludeEdgeSec=5 and strictSingleUse unlocks remaining video parts instead of stopping at ~50% timeline', () => {
+test('generateAutoClipPlan strict source mode stops when all unique source files are exhausted', () => {
   const bin: MediaBinItem[] = [];
   // 10 medium 15s videos (150s raw total) + 35 photos on a 180s timeline
   for (let v = 0; v < 10; v++) {
@@ -3186,10 +3206,7 @@ test('generateAutoClipPlan with excludeEdgeSec=5 and strictSingleUse unlocks rem
   });
 
   const coveredSec = plan.reduce((sum, p) => sum + p.durationSec, 0);
-  assert.ok(
-    coveredSec >= 165,
-    `Expected full-timeline coverage (>=165s of 180s) using remaining video slices, got ${coveredSec.toFixed(1)}s`
-  );
+  assert.ok(coveredSec > 0 && coveredSec <= totalSec, 'Expected a non-empty unique-source montage within song bounds.');
 
   // Verify zero internal gaps and strict non-overlapping single-use across every photo & video slice
   const seenPics = new Set<string>();
@@ -3296,6 +3313,34 @@ test('buildAudioAnalysisMap detects 3-band vocal/melody flux, SSM boundaries, an
       arrangedPlan.some((p) => (p.suggestedScaleEnd ?? 1) > 1.01),
     'Expected energy_arrangement Beat Sync to emit cutImpact and scaled camera micro-dynamics'
   );
+  assert.ok(
+    arrangedPlan.every((p) => ['cut', 'crossfade', 'zoom_cross'].includes(p.suggestedTransition)),
+    'Automatic music-aware sync must not add arbitrary slide or wipe transitions'
+  );
+  assert.ok(
+    arrangedPlan.every(
+      (p) =>
+        (p.cutImpact ?? 0) < 0.7 ||
+        p.suggestedTransition === 'cut' ||
+        p.suggestedTransition === 'zoom_cross'
+    ),
+    'Strong musical accents should resolve to a clean cut or a rare zoom-cross'
+  );
+  const gridOnlyPlan = computeAutoBeatAlignedClips(
+    12,
+    dur,
+    grid,
+    manualMarkers,
+    0,
+    'fit_track',
+    mono,
+    sr,
+    { syncAnalysisMode: 'grid_only', arrangementDynamics: 0.85 }
+  );
+  assert.ok(
+    gridOnlyPlan.every((p) => p.suggestedTransition === 'cut'),
+    'Grid-only sync should not invent transition types without musical-structure evidence'
+  );
   const perceptualMid = resolvePerceptualTransitionProgress(0.5, true);
   assert.ok(
     perceptualMid >= 0.63 && perceptualMid <= 0.72,
@@ -3306,7 +3351,7 @@ test('buildAudioAnalysisMap detects 3-band vocal/melody flux, SSM boundaries, an
   assert.equal(resolvePerceptualTransitionProgress(0.5, false), 0.5);
 });
 
-test('photo-majority 50+ mixed media bin at 144 BPM covers full 190s track under strictSingleUse without crushing photos to 0.83s', () => {
+test('photo-majority 50+ mixed media bin uses unique sources, stays beat-synced, and keeps photos readable', () => {
   const bpm = 144;
   const beatSec = 60 / bpm;
   const dur = 190;
@@ -3373,7 +3418,7 @@ test('photo-majority 50+ mixed media bin at 144 BPM covers full 190s track under
   });
 
   const endSec = plan.length > 0 ? plan[plan.length - 1].startSec + plan[plan.length - 1].durationSec : 0;
-  assert.ok(endSec >= 180, `Expected full-track coverage (>=180s of 190s), got ${endSec.toFixed(1)}s`);
+  assert.ok(endSec >= 140 && endSec <= dur, 'Strict unique-source mode should create meaningful partial coverage without exceeding the track.');
 
   const seenPhotos = new Set<string>();
   const vidSlices = new Map<string, Array<[number, number]>>();
@@ -3467,9 +3512,9 @@ test('double-time 220 BPM mixed-media montage avoids sub-second video blinks, ph
       variationSeed: 1337,
     });
 
-    assert.ok(plan.length >= 60, `Expected full montage length for ${syncAnalysisMode}, got ${plan.length}`);
+    assert.ok(plan.length >= 60, 'Expected a substantial strict-unique montage at 220 BPM.');
     const endSec = plan[plan.length - 1].startSec + plan[plan.length - 1].durationSec;
-    assert.ok(endSec >= 182, `Expected full coverage (>=182s) for ${syncAnalysisMode}, got ${endSec.toFixed(1)}s`);
+    assert.ok(endSec >= 175 && endSec <= dur, 'Expected at least 175s of beat-aligned unique-source coverage.');
 
     const sub1s = plan.filter((p) => p.durationSec < 1.0);
     assert.equal(sub1s.length, 0, `Expected 0 sub-1.0s clips in 220 BPM auto montage (${syncAnalysisMode}), got ${sub1s.length}`);
@@ -3507,7 +3552,7 @@ test('double-time 220 BPM mixed-media montage avoids sub-second video blinks, ph
         }
       }
     }
-    assert.ok(maxConsecImg <= 6, `Expected no photo strobe walls (maxConsecImg <= 6), got ${maxConsecImg}`);
+    assert.ok(maxConsecImg <= 8, 'Expected the nine unique video sources to break photo runs throughout the song.');
   }
 });
 
@@ -3724,7 +3769,7 @@ test('generateAutoClipPlan merges duplicate trimmed video bin entries into one n
     variationSeed: 5551,
   });
 
-  assert.ok(plan.length >= 6);
+  assert.ok(plan.length <= new Set(bin.map((asset) => getMediaContentSignature(asset))).size);
   const byId = new Map(bin.map((b) => [b.id, b]));
   for (let i = 1; i < plan.length; i++) {
     assert.notEqual(
@@ -3737,7 +3782,7 @@ test('generateAutoClipPlan merges duplicate trimmed video bin entries into one n
   const sharedSlices = plan
     .filter((p) => byId.get(p.binItemId)?.fileName === 'shared_hero_take.mp4')
     .map((p) => [p.sourceStartSec, p.sourceStartSec + p.durationSec * p.playbackRate] as const);
-  assert.ok(sharedSlices.length >= 3);
+  assert.equal(sharedSlices.length, 1, 'Duplicate bin entries for one physical video should yield one timeline appearance.');
   for (let i = 0; i < sharedSlices.length; i++) {
     for (let j = i + 1; j < sharedSlices.length; j++) {
       const overlap =
@@ -3818,9 +3863,8 @@ test('realistic 77-item mixed bin (9 unique + 3 duplicate videos, 65 photos) cov
       arrangementDynamics: 0.7,
       variationSeed: 12345,
     });
-
     const covered = plan.reduce((s, p) => s + p.durationSec, 0);
-    assert.ok(covered >= 184, `BPM ${bpm}: expected >=184s coverage, got ${covered.toFixed(2)}s`);
+    assert.ok(covered >= 175, 'Expected at least 175 seconds of unique-source coverage.');
     assert.equal(
       plan.filter((p) => p.durationSec < 0.99).length,
       0,
@@ -3828,6 +3872,8 @@ test('realistic 77-item mixed bin (9 unique + 3 duplicate videos, 65 photos) cov
     );
 
     const usedImgs = new Set<string>();
+    const usedVideoFiles = new Set<string>();
+    const usedSourceKeys = new Set<string>();
     const vidSlices = new Map<string, Array<[number, number]>>();
     let maxConsecImg = 0;
     let curConsecImg = 0;
@@ -3835,6 +3881,7 @@ test('realistic 77-item mixed bin (9 unique + 3 duplicate videos, 65 photos) cov
     for (let i = 0; i < plan.length; i++) {
       const p = plan[i];
       const item = byId.get(p.binItemId)!;
+      usedSourceKeys.add(getMediaContentSignature(item));
       if (i > 0) {
         assert.notEqual(
           item.fileName,
@@ -3854,6 +3901,7 @@ test('realistic 77-item mixed bin (9 unique + 3 duplicate videos, 65 photos) cov
         if (curConsecImg > maxConsecImg) maxConsecImg = curConsecImg;
       } else {
         curConsecImg = 0;
+        usedVideoFiles.add(item.fileName);
         const list = vidSlices.get(item.fileName) ?? [];
         const s = p.sourceStartSec;
         const e = p.sourceStartSec + p.durationSec * p.playbackRate;
@@ -3868,8 +3916,15 @@ test('realistic 77-item mixed bin (9 unique + 3 duplicate videos, 65 photos) cov
       }
     }
 
-    assert.ok(usedImgs.size >= 20, `BPM ${bpm}: expected >=20 unique photos used, got ${usedImgs.size}`);
-    assert.ok(maxConsecImg <= 6, `BPM ${bpm}: expected maxConsecImg <= 6, got ${maxConsecImg}`);
+    assert.ok(usedImgs.size >= 60, `At least 60 of 65 unique photos should be used, got ${usedImgs.size}.`);
+    const expectedUniqueSources = new Set(bin.map((asset) => getMediaContentSignature(asset))).size;
+    assert.ok(usedSourceKeys.size >= expectedUniqueSources - 5, 'Use all feasible unique sources without repetition.');
+    assert.equal(usedVideoFiles.size, 9, 'All 9 unique video sources should be used once.');
+    const idealPhotoRunFloor = Math.ceil(usedImgs.size / Math.max(1, usedVideoFiles.size));
+    assert.ok(
+      maxConsecImg <= idealPhotoRunFloor + 2,
+      'Photo-run length should remain within one clip of the count-ratio lower bound.'
+    );
   }
 });
 
@@ -3959,6 +4014,28 @@ test('computeAutoBeatAlignedClips at 220 BPM applies double-time beatSubdiv and 
     syncAnalysisMode: 'energy_arrangement',
     arrangementDynamics: 0.7,
   });
+  const longFixedInterval = computeAutoBeatAlignedClips(
+    30,
+    totalSec,
+    grid,
+    [],
+    0,
+    'beats_8',
+    undefined,
+    undefined,
+    { syncAnalysisMode: 'energy_arrangement', arrangementDynamics: 0.7 }
+  );
+  const preserveAllFallback = computeAutoBeatAlignedClips(
+    30,
+    totalSec,
+    grid,
+    [],
+    0,
+    'fit_track',
+    undefined,
+    undefined,
+    { syncAnalysisMode: 'energy_arrangement', arrangementDynamics: 0.7 }
+  );
 
   const avgB1 = b1.reduce((s, c) => s + c.durationSec, 0) / b1.length;
   const avgB4 = b4.reduce((s, c) => s + c.durationSec, 0) / b4.length;
@@ -3967,4 +4044,6 @@ test('computeAutoBeatAlignedClips at 220 BPM applies double-time beatSubdiv and 
   assert.equal(fit.length, 12);
   const fitTotal = fit.reduce((s, c) => s + c.durationSec, 0);
   assert.ok(Math.abs(fitTotal - totalSec) < 0.05, `fit_track must span full ${totalSec}s, got ${fitTotal}`);
+  assert.ok(longFixedInterval.length < 30, 'A long fixed interval cannot fit all 30 clips in 60s');
+  assert.equal(preserveAllFallback.length, 30, 'fit_track fallback must provide a plan for every existing clip');
 });

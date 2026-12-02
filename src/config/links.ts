@@ -29,5 +29,5 @@ export function resolveGitHubUrl(): string {
     }
   }
 
-  return 'https://github.com';
+  return 'https://github.com/AlexSheff/Neuromicon-Studio';
 }
