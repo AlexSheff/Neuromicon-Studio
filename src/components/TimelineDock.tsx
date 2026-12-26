@@ -1,5 +1,6 @@
 import {
   ArrowLeftRight,
+  Calendar,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -99,6 +100,7 @@ interface TimelineDockProps {
   onAutoReplaceClip?: (id: string) => void;
   onReorderClip: (fromIdx: number, toIdx: number) => void;
   onReverseClips: () => void;
+  onSortClipsByDate?: (direction: 'asc' | 'desc') => void;
   onCycleClipTransition: (id: string) => void;
   onSetClipTransition: (id: string, tr: SlideTransitionType, applyAll?: boolean) => void;
   onAddGeneratorScene: (
@@ -319,6 +321,7 @@ export function TimelineDock({
   onAutoReplaceClip,
   onReorderClip,
   onReverseClips,
+  onSortClipsByDate,
   onSetClipTransition,
   onAddGeneratorScene,
   onAddFxOverlay,
@@ -3543,6 +3546,32 @@ export function TimelineDock({
                   <ArrowLeftRight className="w-3 h-3 text-gray-400" />
                   <span>{t.reverseClipsBtn}</span>
                 </button>
+                {onSortClipsByDate && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSortClipsByDate('asc');
+                        setMoreMenuOpen(false);
+                      }}
+                      className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
+                    >
+                      <Calendar className="w-3 h-3 text-gray-400" />
+                      <span>{t.timelineSortDateAsc}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSortClipsByDate('desc');
+                        setMoreMenuOpen(false);
+                      }}
+                      className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
+                    >
+                      <Calendar className="w-3 h-3 text-gray-400" />
+                      <span>{t.timelineSortDateDesc}</span>
+                    </button>
+                  </>
+                )}
                 {selectedIndex > 0 && (
                   <button
                     type="button"

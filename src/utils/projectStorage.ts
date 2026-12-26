@@ -22,6 +22,7 @@ export interface SerializedBinItem {
   kind: 'image' | 'video';
   fileName: string;
   fileSize?: number;
+  createdAtMs?: number;
   width: number;
   height: number;
   videoDuration?: number;
@@ -39,6 +40,7 @@ export interface SerializedClip {
   kind: 'image' | 'video' | 'generator';
   fileName: string;
   fileSize?: number;
+  createdAtMs?: number;
   width: number;
   height: number;
   videoDuration?: number;
@@ -339,6 +341,7 @@ export function serializeStudioState(
       kind: b.kind,
       fileName: b.fileName,
       fileSize: b.fileSize,
+      createdAtMs: b.createdAtMs,
       width: b.width,
       height: b.height,
       videoDuration: b.videoDuration,
@@ -355,6 +358,7 @@ export function serializeStudioState(
       kind: m.kind,
       fileName: m.fileName,
       fileSize: m.fileSize,
+      createdAtMs: m.createdAtMs,
       width: m.width,
       height: m.height,
       videoDuration: m.videoDuration,

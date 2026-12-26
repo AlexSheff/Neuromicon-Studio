@@ -22,10 +22,16 @@ import {
   SlideTransitionType,
   StudioConfig,
   SubtitleCue,
+  SyncAnalysisMode,
   TimelineGeneratorOverlay,
   TrimPresetId,
   VisualMediaState,
 } from './types/studio';
+import {
+  compareMediaByCreatedDate,
+  compareMediaByName,
+  resolveMediaCreatedAtMs,
+} from './utils/mediaDate';
 import {
   alignBeatGridToTime,
   analyzeAudioAtTime,
@@ -274,6 +280,25 @@ export default function App() {
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLooping, setIsLooping] = useState(false);
+  const [previewVolume, setPreviewVolume] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem('neuromicon_preview_volume_v1');
+      if (raw !== null) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) return Math.max(0, Math.min(1, parsed));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 1;
+  });
+  const [previewMuted, setPreviewMuted] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('neuromicon_preview_muted_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [currentTime, setCurrentTime] = useState(0);
   const [exportState, setExportState] = useState<ExportProgressState>(IDLE_EXPORT_STATE);
   const [historyFlags, setHistoryFlags] = useState({ canUndo: false, canRedo: false });
@@ -318,6 +343,10 @@ export default function App() {
   const seekRedrawHookedRef = useRef<WeakSet<HTMLVideoElement>>(new WeakSet());
   const drawOnceRef = useRef<() => void>(() => {});
   const isPlayingRef = useRef(false);
+  const previewVolumeRef = useRef(previewVolume);
+  const previewMutedRef = useRef(previewMuted);
+  const exportGainNodeRef = useRef<GainNode | null>(null);
+  const monitorGainNodeRef = useRef<GainNode | null>(null);
 
   const configRef = useRef<StudioConfig>(config);
   const mediaBinRef = useRef<MediaBinItem[]>(mediaBin);
@@ -353,6 +382,8 @@ export default function App() {
   mediaBinRef.current = mediaBin;
   mediaItemsRef.current = mediaItems;
   selectedClipIdRef.current = selectedClipId;
+  previewVolumeRef.current = previewVolume;
+  previewMutedRef.current = previewMuted;
   selectedClipIdsRef.current = selectedClipIds;
   selectedFxIdRef.current = selectedFxId;
   audioRef.current = audio;
@@ -972,8 +1003,13 @@ export default function App() {
         const prewarmSec = prewarmTargets.get(item.id);
         if (activeIds.has(item.id)) {
           if (shouldPlay) {
-            v.muted = !isActive || item.clipAudioMuted || item.clipAudioVolume <= 0.01;
-            v.volume = Math.max(0, Math.min(1, item.clipAudioVolume));
+            const monitorLevel = previewMutedRef.current ? 0 : previewVolumeRef.current;
+            v.muted =
+              !isActive ||
+              item.clipAudioMuted ||
+              item.clipAudioVolume <= 0.01 ||
+              monitorLevel <= 0.001;
+            v.volume = Math.max(0, Math.min(1, item.clipAudioVolume * monitorLevel));
             if (v.paused) {
               if (v.readyState < 1) {
                 applySafeSeek(targetSec);
@@ -1080,15 +1116,31 @@ export default function App() {
         }
         curve[i] =
           computeFadeEnvelope(localT, clipDuration, cfg.fadeInSec, cfg.fadeOutSec) *
-          cfg.audioGain *
           duckMult;
       }
 
       const startCtxTime = ctx.currentTime;
       gainNode.gain.setValueCurveAtTime(curve, startCtxTime, remainingDur);
 
+      let exportGainNode = exportGainNodeRef.current;
+      if (!exportGainNode || exportGainNode.context !== ctx) {
+        exportGainNode = ctx.createGain();
+        exportGainNodeRef.current = exportGainNode;
+      }
+      exportGainNode.gain.setValueAtTime(Math.max(0, Math.min(2, cfg.audioGain ?? 1)), startCtxTime);
+
+      let monitorGainNode = monitorGainNodeRef.current;
+      if (!monitorGainNode || monitorGainNode.context !== ctx) {
+        monitorGainNode = ctx.createGain();
+        monitorGainNode.connect(ctx.destination);
+        monitorGainNodeRef.current = monitorGainNode;
+      }
+      const monitorTarget = previewMutedRef.current ? 0 : previewVolumeRef.current;
+      monitorGainNode.gain.setValueAtTime(monitorTarget, startCtxTime);
+
       src.connect(gainNode);
-      gainNode.connect(ctx.destination);
+      gainNode.connect(exportGainNode);
+      exportGainNode.connect(monitorGainNode);
 
       src.onended = () => {
         if (sourceNodeRef.current === src) {
@@ -1150,6 +1202,7 @@ export default function App() {
           kind: 'image',
           fileName: binItem.fileName,
           fileSize: binItem.fileSize,
+          createdAtMs: binItem.createdAtMs,
           url: binItem.url,
           width: binItem.width,
           height: binItem.height,
@@ -1192,6 +1245,7 @@ export default function App() {
         kind: 'video',
         fileName: binItem.fileName,
         fileSize: binItem.fileSize,
+        createdAtMs: binItem.createdAtMs,
         url: binItem.url,
         width: binItem.width || 1080,
         height: binItem.height || 1920,
@@ -1372,7 +1426,8 @@ export default function App() {
       isSharedUrl = false,
       sourceBlob?: Blob,
       autoPlace?: { atTimeSec?: number; mode?: 'playhead' | 'end' | 'exact' },
-      batchUpload = false
+      batchUpload = false,
+      createdAtMs?: number
     ) => {
       if (blobKey) {
         blobKeyMapRef.current.set(url, blobKey);
@@ -1387,6 +1442,7 @@ export default function App() {
             kind: 'image',
             fileName,
             fileSize: sourceBlob?.size,
+            createdAtMs,
             url,
             width: img.naturalWidth,
             height: img.naturalHeight,
@@ -1430,6 +1486,7 @@ export default function App() {
             kind: 'video',
             fileName,
             fileSize: sourceBlob?.size,
+            createdAtMs,
             url,
             width: video.videoWidth || 1080,
             height: video.videoHeight || 1920,
@@ -1762,6 +1819,7 @@ export default function App() {
                 kind: 'image',
                 fileName: sb.fileName,
                 fileSize: blob.size || sb.fileSize,
+                createdAtMs: sb.createdAtMs,
                 url,
                 width: img.naturalWidth || sb.width,
                 height: img.naturalHeight || sb.height,
@@ -1802,6 +1860,7 @@ export default function App() {
                 kind: 'video',
                 fileName: sb.fileName,
                 fileSize: blob.size || sb.fileSize,
+                createdAtMs: sb.createdAtMs,
                 url,
                 width: vW,
                 height: vH,
@@ -1886,6 +1945,7 @@ export default function App() {
                   kind: 'image',
                   fileName: sc.fileName,
                   fileSize: resolvedClipFileSize,
+                  createdAtMs: sc.createdAtMs,
                   url,
                   width: img.naturalWidth,
                   height: img.naturalHeight,
@@ -1910,6 +1970,7 @@ export default function App() {
                     kind: 'image',
                     fileName: sc.fileName,
                     fileSize: resolvedClipFileSize,
+                    createdAtMs: sc.createdAtMs,
                     url,
                     width: img.naturalWidth,
                     height: img.naturalHeight,
@@ -1968,6 +2029,7 @@ export default function App() {
                   kind: 'video',
                   fileName: sc.fileName,
                   fileSize: finalVideoFileSize,
+                  createdAtMs: sc.createdAtMs,
                   url,
                   width: cachedMeta.width,
                   height: cachedMeta.height,
@@ -1994,6 +2056,7 @@ export default function App() {
                     kind: 'video',
                     fileName: sc.fileName,
                     fileSize: finalVideoFileSize,
+                    createdAtMs: sc.createdAtMs,
                     url,
                     width: cachedMeta.width,
                     height: cachedMeta.height,
@@ -2215,6 +2278,13 @@ export default function App() {
     (files: File[], autoPlaceAtSec?: number) => {
       let placedFirst = false;
       const isBatchUpload = files.length > 1;
+      const validEntries: Array<{
+        file: File;
+        isVideo: boolean;
+        url: string;
+        blobKey: string;
+        autoPlace?: { atTimeSec?: number; mode?: 'playhead' | 'end' | 'exact' };
+      }> = [];
       for (const file of files) {
         if (!file || file.size === 0 || file.size > MAX_UPLOAD_BYTES) {
           const classified = classifyMediaError({
@@ -2258,17 +2328,31 @@ export default function App() {
               : ({ mode: 'end' } as const)
             : undefined;
         placedFirst = true;
-        ingestVisualAssetFromUrl(
-          url,
-          file.name,
-          isVideo ? 'video' : 'image',
-          blobKey,
-          false,
-          file,
-          autoPlace,
-          isBatchUpload
-        );
+        validEntries.push({ file, isVideo, url, blobKey, autoPlace });
       }
+      if (validEntries.length === 0) return;
+      void Promise.all(
+        validEntries.map((entry) =>
+          resolveMediaCreatedAtMs(entry.file, entry.file.name).then((createdAtMs) => ({
+            entry,
+            createdAtMs,
+          }))
+        )
+      ).then((resolved) => {
+        for (const { entry, createdAtMs } of resolved) {
+          ingestVisualAssetFromUrl(
+            entry.url,
+            entry.file.name,
+            entry.isVideo ? 'video' : 'image',
+            entry.blobKey,
+            false,
+            entry.file,
+            entry.autoPlace,
+            isBatchUpload,
+            createdAtMs
+          );
+        }
+      });
     },
     [ingestVisualAssetFromUrl, lang, showError]
   );
@@ -2581,6 +2665,7 @@ export default function App() {
             preferAvoidVideoRangesByUrl: !isAppend ? preferAvoidVideoRangesByUrl : undefined,
             fillToTargetEnd: Boolean(aud),
             strictSingleUse: !effectiveSyncCfg.allowReuseWhenExhausted,
+            allowVideoSliceOnce: Boolean(effectiveSyncCfg.allowVideoSliceOnce),
             hasAudio: Boolean(aud),
             monoData: monoDataRef.current,
             sampleRate: aud?.sampleRate,
@@ -3640,7 +3725,11 @@ export default function App() {
   }, [config.trimEnd, config.trimStart, pushImmediateHistory]);
 
   const handleAutoBeatSyncClips = useCallback(
-    (mode: BeatSyncMode = 'fit_track', applyMotionAndTrans = false) => {
+    (
+      mode: BeatSyncMode = 'fit_track',
+      applyMotionAndTrans = false,
+      analysisModeOverride?: SyncAnalysisMode
+    ) => {
       const items = mediaItemsRef.current;
       const aud = audioRef.current;
       if (!aud || items.length === 0) return;
@@ -3657,7 +3746,7 @@ export default function App() {
         monoDataRef.current,
         aud.sampleRate,
         {
-          syncAnalysisMode: cfg.syncAnalysisMode ?? 'energy_arrangement',
+          syncAnalysisMode: analysisModeOverride ?? cfg.syncAnalysisMode ?? 'energy_arrangement',
           arrangementDynamics: cfg.arrangementDynamics ?? 0.7,
         }
       );
@@ -3819,6 +3908,76 @@ export default function App() {
       return out;
     });
   }, [getEffectiveTimelineBounds, pushImmediateHistory]);
+
+  const handleSortBin = useCallback(
+    (mode: 'date_asc' | 'date_desc' | 'name') => {
+      if (mediaBinRef.current.length < 2) return;
+      pushImmediateHistory();
+      setMediaBin((prev) => {
+        const next = [...prev];
+        if (mode === 'name') {
+          next.sort(compareMediaByName);
+        } else {
+          const dir = mode === 'date_asc' ? 'asc' : 'desc';
+          next.sort((a, b) => compareMediaByCreatedDate(a, b, dir));
+        }
+        mediaBinRef.current = next;
+        return next;
+      });
+    },
+    [pushImmediateHistory]
+  );
+
+  const handleSortClipsByDate = useCallback(
+    (direction: 'asc' | 'desc') => {
+      if (mediaItemsRef.current.length < 2) return;
+      pushImmediateHistory();
+      setMediaItems((prev) => {
+        const sorted = [...prev].sort((a, b) => compareMediaByCreatedDate(a, b, direction));
+        if (configRef.current.slideshowMode !== 'manual') {
+          return sorted;
+        }
+        const hasAud = Boolean(audioRef.current);
+        const maxTimeline = hasAud
+          ? getEffectiveTimelineBounds(configRef.current, prev, audioRef.current).clipDuration
+          : 3600;
+        const intervals = getNormalizedManualClipIntervals(prev);
+        const totalDur = intervals.reduce((s, iv) => s + iv.durationSec, 0);
+        let cursor =
+          intervals.length > 0
+            ? hasAud && intervals[0].startSec + totalDur > maxTimeline
+              ? 0
+              : intervals[0].startSec
+            : 0;
+        const out: VisualMediaState[] = [];
+        for (const m of sorted) {
+          if (hasAud && cursor >= maxTimeline - 0.4) break;
+          const dur = Math.max(0.4, m.durationSec || 4);
+          const start = Number(cursor.toFixed(2));
+          const clampedDur = hasAud
+            ? Number(Math.max(0.4, Math.min(dur, maxTimeline - start)).toFixed(2))
+            : dur;
+          cursor += clampedDur;
+          out.push({ ...m, startSec: start, durationSec: clampedDur });
+        }
+        return out;
+      });
+      showUndoToast(tFor(langRef.current).toastSortedByDate);
+    },
+    [getEffectiveTimelineBounds, pushImmediateHistory, showUndoToast]
+  );
+
+  const handleChangePreviewVolume = useCallback((nextVal: number) => {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(nextVal) ? nextVal : 1));
+    setPreviewVolume(clamped);
+    if (clamped > 0.001 && previewMutedRef.current) {
+      setPreviewMuted(false);
+    }
+  }, []);
+
+  const handleTogglePreviewMute = useCallback(() => {
+    setPreviewMuted((prev) => !prev);
+  }, []);
 
   const handleSetClipTransition = useCallback(
     (id: string, transitionOut: SlideTransitionType, applyAll = false) => {
@@ -4689,6 +4848,7 @@ export default function App() {
                 kind: 'image',
                 fileName: sb.fileName,
                 fileSize: blob.size || sb.fileSize,
+                createdAtMs: sb.createdAtMs,
                 url,
                 width: img.naturalWidth || sb.width || 1920,
                 height: img.naturalHeight || sb.height || 1080,
@@ -4722,6 +4882,7 @@ export default function App() {
                 kind: 'video',
                 fileName: sb.fileName,
                 fileSize: blob.size || sb.fileSize,
+                createdAtMs: sb.createdAtMs,
                 url,
                 width: video.videoWidth || sb.width || 1080,
                 height: video.videoHeight || sb.height || 1920,
@@ -4797,6 +4958,7 @@ export default function App() {
                   kind: 'image',
                   fileName: sc.fileName,
                   fileSize: importedClipSize,
+                  createdAtMs: sc.createdAtMs,
                   url,
                   width: img.naturalWidth || sc.width || 1920,
                   height: img.naturalHeight || sc.height || 1080,
@@ -4821,6 +4983,7 @@ export default function App() {
                     kind: 'image',
                     fileName: sc.fileName,
                     fileSize: importedClipSize,
+                    createdAtMs: sc.createdAtMs,
                     url,
                     width: img.naturalWidth || sc.width || 1920,
                     height: img.naturalHeight || sc.height || 1080,
@@ -4871,6 +5034,7 @@ export default function App() {
                   kind: 'video',
                   fileName: sc.fileName,
                   fileSize: importedClipSize,
+                  createdAtMs: sc.createdAtMs,
                   url,
                   width: vW,
                   height: vH,
@@ -4897,6 +5061,7 @@ export default function App() {
                     kind: 'video',
                     fileName: sc.fileName,
                     fileSize: importedClipSize,
+                    createdAtMs: sc.createdAtMs,
                     url,
                     width: video.videoWidth || sc.width || 1080,
                     height: video.videoHeight || sc.height || 1920,
@@ -5358,7 +5523,7 @@ export default function App() {
             clickGain.gain.setValueAtTime(isDownbeat ? 0.24 : 0.14, whenCtx);
             clickGain.gain.exponentialRampToValueAtTime(0.0008, whenCtx + 0.036);
             osc.connect(clickGain);
-            clickGain.connect(ctx.destination);
+            clickGain.connect(monitorGainNodeRef.current ?? ctx.destination);
             osc.start(whenCtx);
             osc.stop(whenCtx + 0.04);
           } catch {
@@ -5399,6 +5564,42 @@ export default function App() {
       drawOnce();
     }
   }, [audio, config, currentTime, drawOnce, getEffectiveTimelineBounds, isPlaying, mediaItems, syncVideosAtLocalTime]);
+
+  // Persist monitor volume/mute and apply live gain updates without interrupting playback
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('neuromicon_preview_volume_v1', String(previewVolume));
+      window.localStorage.setItem('neuromicon_preview_muted_v1', previewMuted ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    const level = previewMuted ? 0 : previewVolume;
+    const node = monitorGainNodeRef.current;
+    if (node) {
+      node.gain.setTargetAtTime(level, node.context.currentTime, 0.015);
+    }
+    if (isPlayingRef.current) {
+      for (const item of mediaItemsRef.current) {
+        if (item.kind !== 'video' || !item.videoElement) continue;
+        const v = item.videoElement;
+        if (!v.paused) {
+          v.volume = Math.max(0, Math.min(1, item.clipAudioVolume * level));
+          v.muted = item.clipAudioMuted || item.clipAudioVolume <= 0.01 || level <= 0.001;
+        }
+      }
+    }
+  }, [previewVolume, previewMuted]);
+
+  useEffect(() => {
+    const node = exportGainNodeRef.current;
+    if (node) {
+      node.gain.setTargetAtTime(
+        Math.max(0, Math.min(2, config.audioGain ?? 1)),
+        node.context.currentTime,
+        0.02
+      );
+    }
+  }, [config.audioGain]);
 
   // Global Keyboard Shortcuts (ignoring text inputs & interactive controls)
   useEffect(() => {
@@ -5459,9 +5660,13 @@ export default function App() {
         handleSetTrimEnd(currentTimeRef.current);
         return;
       }
-      if (e.code === 'KeyM') {
+      if (e.code === 'KeyM' && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        handleAddBeatMarker();
+        if (e.shiftKey) {
+          handleTogglePreviewMute();
+        } else {
+          handleAddBeatMarker();
+        }
         return;
       }
       if (e.code === 'Comma') {
@@ -5489,12 +5694,23 @@ export default function App() {
         if (target?.closest('[role="slider"]')) return;
         e.preventDefault();
         handleSeekAbsolute(currentTimeRef.current + (e.shiftKey ? 2.0 : 0.5));
+        return;
+      }
+      if (e.code === 'ArrowUp' && !isInteractiveControl) {
+        e.preventDefault();
+        handleChangePreviewVolume(Number((previewVolumeRef.current + 0.05).toFixed(2)));
+        return;
+      }
+      if (e.code === 'ArrowDown' && !isInteractiveControl) {
+        e.preventDefault();
+        handleChangePreviewVolume(Number((previewVolumeRef.current - 0.05).toFixed(2)));
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     handleAddBeatMarker,
+    handleChangePreviewVolume,
     handleDuplicateClip,
     handleDuplicateFxOverlay,
     handleRedo,
@@ -5505,6 +5721,7 @@ export default function App() {
     handleSplitClipAtPlayhead,
     handleStepFrame,
     handleTogglePlay,
+    handleTogglePreviewMute,
     handleUndo,
   ]);
 
@@ -5960,6 +6177,7 @@ export default function App() {
               onCreateRandomBeatAutoClip={handleCreateRandomBeatAutoClip}
               onMoveBinItem={handleMoveBinItem}
               onReorderBinItem={handleReorderBinItem}
+              onSortBin={handleSortBin}
               onRemoveBinItem={handleRemoveBinItem}
               onClearBin={handleClearBin}
               onAddGeneratorScene={handleAddGeneratorScene}
@@ -5967,6 +6185,7 @@ export default function App() {
               onInspectClip={handleInspectClip}
               onDuplicateClip={handleDuplicateClip}
               onReverseClips={handleReverseClips}
+              onSortClipsByDate={handleSortClipsByDate}
               onRemoveVisual={handleRemoveVisual}
               onClearVisuals={handleClearVisuals}
               onFitClipsToAudio={handleFitClipsToAudio}
@@ -6015,9 +6234,13 @@ export default function App() {
           config={config}
           isPlaying={isPlaying}
           isLooping={isLooping}
+          previewVolume={previewVolume}
+          previewMuted={previewMuted}
           currentTime={currentTime}
           onTogglePlay={handleTogglePlay}
           onToggleLoop={() => setIsLooping((v) => !v)}
+          onChangePreviewVolume={handleChangePreviewVolume}
+          onTogglePreviewMute={handleTogglePreviewMute}
           onResetToTrimStart={handleResetToTrimStart}
           onSnapshotPng={handleSnapshotPng}
           onStepFrame={handleStepFrame}
@@ -6117,6 +6340,7 @@ export default function App() {
         onAutoReplaceClip={handleAutoReplaceClip}
         onReorderClip={handleReorderClip}
         onReverseClips={handleReverseClips}
+        onSortClipsByDate={handleSortClipsByDate}
         onCycleClipTransition={handleCycleClipTransition}
         onSetClipTransition={handleSetClipTransition}
         onAddGeneratorScene={handleAddGeneratorScene}

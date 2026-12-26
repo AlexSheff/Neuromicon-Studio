@@ -14,6 +14,9 @@ import {
   Repeat,
   RotateCcw,
   SlidersHorizontal,
+  Volume1,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -38,9 +41,13 @@ interface PreviewStageProps {
   config: StudioConfig;
   isPlaying: boolean;
   isLooping: boolean;
+  previewVolume: number;
+  previewMuted: boolean;
   currentTime: number;
   onTogglePlay: () => void;
   onToggleLoop: () => void;
+  onChangePreviewVolume: (volume: number) => void;
+  onTogglePreviewMute: () => void;
   onResetToTrimStart: () => void;
   onSnapshotPng: () => void;
   onStepFrame: (deltaFrames: -1 | 1) => void;
@@ -85,9 +92,13 @@ export function PreviewStage({
   config,
   isPlaying,
   isLooping,
+  previewVolume,
+  previewMuted,
   currentTime,
   onTogglePlay,
   onToggleLoop,
+  onChangePreviewVolume,
+  onTogglePreviewMute,
   onResetToTrimStart,
   onSnapshotPng,
   onStepFrame,
@@ -314,6 +325,8 @@ export function PreviewStage({
                       ['Del', lang === 'ru' ? 'Удалить клип' : 'Ripple delete clip'],
                       [', / .', lang === 'ru' ? 'Шаг -1 / +1 кадр' : 'Step -1 / +1 frame'],
                       ['← / →', lang === 'ru' ? 'Перемотка ±0.5с' : 'Seek ±0.5s'],
+                      ['Shift+M', t.shortcutMuteAudio],
+                      ['↑ / ↓', t.shortcutVolumeStep],
                       ['Ctrl+Z / Y', lang === 'ru' ? 'Отмена / Повтор' : 'Undo / Redo'],
                     ].map(([keyLabel, desc]) => (
                       <div key={keyLabel} className="flex items-center justify-between gap-2">
@@ -605,6 +618,45 @@ export function PreviewStage({
             <Repeat className="w-3.5 h-3.5" aria-hidden="true" />
             <span className="hidden xl:inline">{t.loopPlaybackLabel}</span>
           </button>
+
+          <div
+            className="inline-flex items-center gap-1.5 pl-1.5 pr-2 py-1 rounded-md border border-[#262B38] bg-[#141821]"
+            title={`${t.masterVolumeLabel}: ${previewMuted ? '0%' : `${Math.round(previewVolume * 100)}%`}`}
+          >
+            <button
+              type="button"
+              onClick={onTogglePreviewMute}
+              aria-label={previewMuted ? t.unmuteAudioBtn : t.muteAudioBtn}
+              aria-pressed={previewMuted}
+              title={`${previewMuted ? t.unmuteAudioBtn : t.muteAudioBtn} (Shift+M)`}
+              className={`p-0.5 rounded transition-colors cursor-pointer ${
+                previewMuted || previewVolume <= 0.001
+                  ? 'text-rose-400 hover:text-rose-300'
+                  : 'text-gray-300 hover:text-amber-300'
+              }`}
+            >
+              {previewMuted || previewVolume <= 0.001 ? (
+                <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : previewVolume < 0.5 ? (
+                <Volume1 className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={previewMuted ? 0 : previewVolume}
+              onChange={(e) => onChangePreviewVolume(Number(e.target.value))}
+              aria-label={t.masterVolumeLabel}
+              className="studio-slider w-16 sm:w-20 cursor-pointer"
+            />
+            <span className="hidden md:inline text-[10px] font-mono tabular-nums text-gray-400 w-7 text-right">
+              {previewMuted ? '0%' : `${Math.round(previewVolume * 100)}%`}
+            </span>
+          </div>
         </div>
 
         <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-gray-300">

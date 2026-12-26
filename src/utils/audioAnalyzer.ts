@@ -3057,6 +3057,7 @@ export interface AutoClipGenerateConfig {
   excludeEdgeSec?: number;
   mediaPriority?: AutoClipMediaPriority;
   allowReuseWhenExhausted?: boolean;
+  allowVideoSliceOnce?: boolean;
   syncAnalysisMode?: SyncAnalysisMode;
   arrangementDynamics?: number;
   variationSeed?: number;
@@ -3267,6 +3268,7 @@ export const DEFAULT_AUTO_CLIP_CONFIG: AutoClipGenerateConfig = {
   excludeEdgeSec: 5,
   mediaPriority: 'auto',
   allowReuseWhenExhausted: false,
+  allowVideoSliceOnce: false,
 };
 
 export interface AutoBeatSlicePlacement {
@@ -4184,6 +4186,7 @@ export function generateAutoClipPlan(
     preferAvoidVideoRangesByUrl?: Map<string, Array<[number, number]>>;
     fillToTargetEnd?: boolean;
     strictSingleUse?: boolean;
+    allowVideoSliceOnce?: boolean;
     hasAudio?: boolean;
     monoData?: Float32Array;
     sampleRate?: number;
@@ -4214,6 +4217,7 @@ export function generateAutoClipPlan(
   const avoidAdjacentRepeat = options.avoidAdjacentRepeat ?? true;
   const shouldShuffle = options.shuffleOrder ?? mode !== 'sequential';
   const strictSingleUse = options.strictSingleUse ?? false;
+  const uniqueVideoSourceOnly = strictSingleUse && !(options.allowVideoSliceOnce ?? false);
   const fillToTargetEnd = options.fillToTargetEnd ?? false;
   const hasAudio = options.hasAudio ?? true;
   const excludeEdgeSec = Math.max(0, options.excludeEdgeSec ?? 5);
@@ -4364,9 +4368,15 @@ export function generateAutoClipPlan(
     usedImageKeys.clear();
     if (respectExclusions) {
       for (const k of excludedImgKeys) usedImageKeys.add(k);
-      for (const k of excludedSourceKeys) usedImageKeys.add(k);
-      for (const k of [...excludedImgKeys, ...excludedSourceKeys]) {
-        usageCountByKey.set(k, Math.max(1, usageCountByKey.get(k) ?? 0));
+      if (uniqueVideoSourceOnly) {
+        for (const k of excludedSourceKeys) usedImageKeys.add(k);
+        for (const k of [...excludedImgKeys, ...excludedSourceKeys]) {
+          usageCountByKey.set(k, Math.max(1, usageCountByKey.get(k) ?? 0));
+        }
+      } else {
+        for (const k of excludedImgKeys) {
+          usageCountByKey.set(k, Math.max(1, usageCountByKey.get(k) ?? 0));
+        }
       }
     }
     const baseIntervalsByKey = new Map<string, Array<[number, number]>>();
@@ -5469,8 +5479,8 @@ export function generateAutoClipPlan(
     preferTrimmedSlice: boolean,
     sequentialCursor: boolean
   ): boolean => {
-    if (excludedSourceKeys.has(entry.contentKey)) return false;
-    if (strictSingleUse && (usageCountByKey.get(entry.contentKey) ?? 0) > 0) return false;
+    if (uniqueVideoSourceOnly && excludedSourceKeys.has(entry.contentKey)) return false;
+    if (uniqueVideoSourceOnly && (usageCountByKey.get(entry.contentKey) ?? 0) > 0) return false;
     if (entry.kind === 'image') return !usedImageKeys.has(entry.contentKey);
     if (!isTrimmedOk(entry, dur, preferTrimmedSlice)) return false;
     const mediaNeed = dur * entry.rate;
@@ -5493,8 +5503,8 @@ export function generateAutoClipPlan(
   const hasAnyUnusedFootage = (minVideoSpan = splitFloor, excludeContentKey?: string | null): boolean => {
     for (const entry of pool) {
       if (excludeContentKey && entry.contentKey === excludeContentKey) continue;
-      if (excludedSourceKeys.has(entry.contentKey)) continue;
-      if (strictSingleUse && (usageCountByKey.get(entry.contentKey) ?? 0) > 0) continue;
+      if (uniqueVideoSourceOnly && excludedSourceKeys.has(entry.contentKey)) continue;
+      if (uniqueVideoSourceOnly && (usageCountByKey.get(entry.contentKey) ?? 0) > 0) continue;
       if (entry.kind === 'image') {
         if (!usedImageKeys.has(entry.contentKey)) return true;
       } else {
@@ -6258,8 +6268,8 @@ export function generateAutoClipPlan(
       if (matchedIdx < 0) {
         const hasNonAdjUnused = pool.some(
           (e) =>
-            !excludedSourceKeys.has(e.contentKey) &&
-            (!strictSingleUse || (usageCountByKey.get(e.contentKey) ?? 0) === 0) &&
+            (!uniqueVideoSourceOnly || !excludedSourceKeys.has(e.contentKey)) &&
+            (!uniqueVideoSourceOnly || (usageCountByKey.get(e.contentKey) ?? 0) === 0) &&
             (!avoidAdjacentRepeat || uniqueKeyCount <= 1 || e.contentKey !== lastContentKey) &&
             (e.kind === 'image'
               ? !usedImageKeys.has(e.contentKey)
@@ -6613,7 +6623,7 @@ export function generateAutoClipPlan(
       for (const v of poolVideos) {
         if (seenKeys.has(v.contentKey)) continue;
         seenKeys.add(v.contentKey);
-        if (excludedSourceKeys.has(v.contentKey)) continue;
+        if (uniqueVideoSourceOnly && excludedSourceKeys.has(v.contentKey)) continue;
         const prim = freeRangesByKey.get(v.contentKey) ?? [];
         for (const [a, b] of prim) remVid += Math.max(0, b - a) / v.rate;
         if (!secondaryEdgesUnlocked) {
@@ -6659,7 +6669,7 @@ export function generateAutoClipPlan(
       let eligible = filterByMixedPriority(rawEligible, slot, false, mixCtx);
 
       // Distribute the one-shot video pool through the arrangement instead of consuming all video sources early.
-      if (strictSingleUse && hasMixedPool && excludedSourceKeys.size === 0) {
+      if (uniqueVideoSourceOnly && hasMixedPool && excludedSourceKeys.size === 0) {
         const uniqueVideoKeys = new Set(poolVideos.map((video) => video.contentKey));
         const usedVideoKeys = [...uniqueVideoKeys].filter((key) => (usageCountByKey.get(key) ?? 0) > 0).length;
         const expectedVideoKeys = uniqueVideoKeys.size * Math.min(1, slot.startSec / Math.max(1, targetLimit));
@@ -7648,10 +7658,14 @@ export function planAutoClipsAroundLocked(
         preferAvoidVideoRangesByUrl: options.preferAvoidVideoRangesByUrl,
         fillToTargetEnd: Boolean(options.hasAudio),
         strictSingleUse: !autoCfg.allowReuseWhenExhausted,
+        allowVideoSliceOnce: Boolean(autoCfg.allowVideoSliceOnce),
         hasAudio: Boolean(options.hasAudio),
         monoData: options.monoData,
         sampleRate: options.sampleRate,
-        excludeUsedContentKeys: options.excludeUsedContentKeys,
+        excludeUsedContentKeys:
+          autoCfg.allowReuseWhenExhausted || autoCfg.allowVideoSliceOnce
+            ? undefined
+            : options.excludeUsedContentKeys,
         syncAnalysisMode: autoCfg.syncAnalysisMode,
         arrangementDynamics: autoCfg.arrangementDynamics,
         variationSeed: autoCfg.variationSeed,
@@ -7724,12 +7738,16 @@ export function planAutoClipsAroundLocked(
         shuffleOrder: autoCfg.shuffleOrder,
         excludeEdgeSec: autoCfg.excludeEdgeSec ?? 5,
         excludeUsedUrls: usedUrls,
-        excludeUsedContentKeys: autoCfg.allowReuseWhenExhausted ? undefined : usedContentKeys,
+        excludeUsedContentKeys:
+          autoCfg.allowReuseWhenExhausted || autoCfg.allowVideoSliceOnce
+            ? undefined
+            : usedContentKeys,
         excludeVideoRangesByUrl: usedVideoRanges,
         preferAvoidUrls: options.preferAvoidUrls,
         preferAvoidVideoRangesByUrl: options.preferAvoidVideoRangesByUrl,
         fillToTargetEnd: true,
         strictSingleUse: !autoCfg.allowReuseWhenExhausted,
+        allowVideoSliceOnce: Boolean(autoCfg.allowVideoSliceOnce),
         hasAudio: Boolean(options.hasAudio),
         monoData: options.monoData,
         sampleRate: options.sampleRate,

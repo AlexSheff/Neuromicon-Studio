@@ -40,6 +40,11 @@ import {
 } from '../audioAnalyzer';
 import { parseID3Tags } from '../id3Parser';
 import {
+  compareMediaByCreatedDate,
+  parseDateFromFileName,
+  parseJpegExifDateMsFromBytes,
+} from '../mediaDate';
+import {
   DEFAULT_CLIP_TRANSFORM,
   DEFAULT_STUDIO_CONFIG,
   STUDIO_CINEMA_PRESETS,
@@ -4097,3 +4102,221 @@ test('resolveSlideshowBeatCuts uses calibrated beatGrid even under default auto 
   });
   assert.deepEqual(manualOverrideCuts, [0, 3.25]);
 });
+
+test('mediaDate parses camera/screenshot/WhatsApp filenames, EXIF DateTimeOriginal, and sorts unknown dates last', () => {
+  const d1 = parseDateFromFileName('IMG_20250412_183045.jpg');
+  assert.ok(d1 !== undefined);
+  const dt1 = new Date(d1);
+  assert.equal(dt1.getFullYear(), 2025);
+  assert.equal(dt1.getMonth(), 3);
+  assert.equal(dt1.getDate(), 12);
+  assert.equal(dt1.getHours(), 18);
+  assert.equal(dt1.getMinutes(), 30);
+  assert.equal(dt1.getSeconds(), 45);
+
+  const d2 = parseDateFromFileName('Screenshot_2024-11-03-09-15-22.png');
+  assert.ok(d2 !== undefined);
+  assert.equal(new Date(d2).getFullYear(), 2024);
+  assert.equal(new Date(d2).getMonth(), 10);
+
+  const d3 = parseDateFromFileName('IMG-20230705-WA0003.jpg');
+  assert.ok(d3 !== undefined);
+  assert.equal(new Date(d3).getFullYear(), 2023);
+  assert.equal(new Date(d3).getDate(), 5);
+
+  assert.equal(parseDateFromFileName('random_clip.mp4'), undefined);
+  assert.equal(parseDateFromFileName('shot_18500101_120000.jpg'), undefined);
+
+  // Build synthetic minimal JPEG with APP1 EXIF TIFF (little-endian II) containing DateTimeOriginal (0x9003)
+  const exifDateStr = '2026:02:14 20:15:30\0';
+  const tiff = new Uint8Array(64);
+  const tv = new DataView(tiff.buffer);
+  tiff[0] = 0x49; // 'I'
+  tiff[1] = 0x49; // 'I'
+  tv.setUint16(2, 42, true); // TIFF magic
+  tv.setUint32(4, 8, true); // IFD0 offset = 8
+  tv.setUint16(8, 1, true); // IFD0 entry count = 1
+  tv.setUint16(10, 0x9003, true); // DateTimeOriginal tag (accepted directly in IFD0 scan)
+  tv.setUint16(12, 2, true); // ASCII
+  tv.setUint32(14, exifDateStr.length, true);
+  tv.setUint32(18, 26, true); // value offset
+  tv.setUint32(22, 0, true); // next IFD
+  for (let i = 0; i < exifDateStr.length; i++) {
+    tiff[26 + i] = exifDateStr.charCodeAt(i);
+  }
+  const app1Header = [0xff, 0xd8, 0xff, 0xe1];
+  const app1PayloadLen = 2 + 6 + tiff.length;
+  const jpeg = new Uint8Array(4 + 2 + 6 + tiff.length);
+  jpeg.set(app1Header, 0);
+  const jv = new DataView(jpeg.buffer);
+  jv.setUint16(4, app1PayloadLen, false);
+  jpeg.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 6); // "Exif\0\0"
+  jpeg.set(tiff, 12);
+
+  const parsedExif = parseJpegExifDateMsFromBytes(jpeg);
+  assert.ok(parsedExif !== undefined);
+  const edt = new Date(parsedExif);
+  assert.equal(edt.getFullYear(), 2026);
+  assert.equal(edt.getMonth(), 1);
+  assert.equal(edt.getDate(), 14);
+  assert.equal(edt.getHours(), 20);
+  assert.equal(edt.getMinutes(), 15);
+  assert.equal(edt.getSeconds(), 30);
+
+  const items = [
+    { fileName: 'unknown_b.jpg', createdAtMs: undefined },
+    { fileName: 'IMG_20250412_183045.jpg', createdAtMs: undefined },
+    { fileName: 'explicit_old.mp4', createdAtMs: Date.UTC(2022, 0, 1) },
+    { fileName: 'unknown_a.jpg', createdAtMs: undefined },
+  ];
+  const asc = [...items].sort((a, b) => compareMediaByCreatedDate(a, b, 'asc'));
+  assert.deepEqual(
+    asc.map((x) => x.fileName),
+    ['explicit_old.mp4', 'IMG_20250412_183045.jpg', 'unknown_a.jpg', 'unknown_b.jpg']
+  );
+  const desc = [...items].sort((a, b) => compareMediaByCreatedDate(a, b, 'desc'));
+  assert.deepEqual(
+    desc.map((x) => x.fileName),
+    ['IMG_20250412_183045.jpg', 'explicit_old.mp4', 'unknown_a.jpg', 'unknown_b.jpg']
+  );
+});
+
+test('allowVideoSliceOnce toggles between whole-file-once default and non-overlapping video slicing', () => {
+  const binItems: MediaBinItem[] = [
+    {
+      id: 'vid-long-1',
+      kind: 'video',
+      fileName: 'concert_a.mp4',
+      fileSize: 500000,
+      url: 'blob:vid-long-1',
+      width: 1920,
+      height: 1080,
+      videoDuration: 45,
+      defaultDurationSec: 45,
+    },
+    {
+      id: 'vid-long-2',
+      kind: 'video',
+      fileName: 'concert_b.mp4',
+      fileSize: 600000,
+      url: 'blob:vid-long-2',
+      width: 1920,
+      height: 1080,
+      videoDuration: 45,
+      defaultDurationSec: 45,
+    },
+  ];
+  const beatGrid = {
+    bpm: 120,
+    exactBpm: 120,
+    beatSec: 0.5,
+    beats: Array.from({ length: 81 }, (_, i) => i * 0.5),
+    downbeatOffset: 0,
+  };
+
+  const wholeFilePlan = generateAutoClipPlan(binItems, beatGrid, [], 0, 32, {
+    strictSingleUse: true,
+    allowVideoSliceOnce: false,
+    fillToTargetEnd: true,
+    excludeEdgeSec: 0,
+    minClipSec: 2,
+    maxClipSec: 6,
+    variationSeed: 42,
+    hasAudio: true,
+  });
+  const countByVidDefault = new Map<string, number>();
+  for (const p of wholeFilePlan) {
+    countByVidDefault.set(p.binItemId, (countByVidDefault.get(p.binItemId) ?? 0) + 1);
+  }
+  assert.ok((countByVidDefault.get('vid-long-1') ?? 0) <= 1);
+  assert.ok((countByVidDefault.get('vid-long-2') ?? 0) <= 1);
+  assert.equal(wholeFilePlan.length, 2);
+
+  const sliceOncePlan = generateAutoClipPlan(binItems, beatGrid, [], 0, 32, {
+    strictSingleUse: true,
+    allowVideoSliceOnce: true,
+    fillToTargetEnd: true,
+    excludeEdgeSec: 0,
+    minClipSec: 2,
+    maxClipSec: 5,
+    variationSeed: 42,
+    hasAudio: true,
+  });
+  assert.ok(sliceOncePlan.length > 4, `Expected multiple non-overlapping slices, got ${sliceOncePlan.length}`);
+  const lastEnd = sliceOncePlan[sliceOncePlan.length - 1].startSec + sliceOncePlan[sliceOncePlan.length - 1].durationSec;
+  assert.ok(lastEnd >= 30, `Expected slice-once plan to cover >=30s of 32s timeline, got ${lastEnd}`);
+
+  // Verify zero overlapping source time ranges per video file
+  const slicesById = new Map<string, Array<[number, number]>>();
+  for (const p of sliceOncePlan) {
+    const start = p.sourceStartSec;
+    const end = p.sourceStartSec + p.durationSec * Math.max(0.25, p.playbackRate || 1);
+    const list = slicesById.get(p.binItemId) ?? [];
+    list.push([start, end]);
+    slicesById.set(p.binItemId, list);
+  }
+  for (const [id, ranges] of slicesById.entries()) {
+    const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < sorted.length; i++) {
+      assert.ok(
+        sorted[i][0] >= sorted[i - 1][1] - 0.01,
+        `Overlapping slice detected for ${id}: ${JSON.stringify(sorted[i - 1])} vs ${JSON.stringify(sorted[i])}`
+      );
+    }
+  }
+
+  // Also verify planAutoClipsAroundLocked preserves non-overlapping slices when allowVideoSliceOnce is true
+  const lockedClip: VisualMediaState = {
+    id: 'locked-1',
+    kind: 'video',
+    fileName: 'concert_a.mp4',
+    fileSize: 500000,
+    url: 'blob:vid-long-1',
+    width: 1920,
+    height: 1080,
+    videoDuration: 45,
+    startSec: 8,
+    durationSec: 4,
+    sourceStartSec: 10,
+    playbackRate: 1,
+    transitionOut: 'cut',
+    transitionDurationSec: 0,
+    transform: { ...DEFAULT_CLIP_TRANSFORM },
+    clipAudioVolume: 0,
+    clipAudioMuted: true,
+    locked: true,
+  };
+  const lockedRes = planAutoClipsAroundLocked(
+    [lockedClip],
+    binItems,
+    beatGrid,
+    [],
+    0,
+    24,
+    {
+      mode: 'auto_rhythm',
+      rhythm: 'auto',
+      transitionStyle: 'musical',
+      motionLevel: 'gentle',
+      targetMode: 'replace',
+      minClipSec: 2,
+      maxClipSec: 5,
+      targetDurationSec: null,
+      avoidAdjacentRepeat: true,
+      shuffleOrder: true,
+      excludeEdgeSec: 0,
+      allowReuseWhenExhausted: false,
+      allowVideoSliceOnce: true,
+      variationSeed: 7,
+    },
+    { hasAudio: true }
+  );
+  assert.ok(lockedRes.placements.length >= 2);
+  for (const p of lockedRes.placements) {
+    if (p.binItemId !== 'vid-long-1') continue;
+    const pEnd = p.sourceStartSec + p.durationSec * Math.max(0.25, p.playbackRate || 1);
+    const overlapsLocked = p.sourceStartSec < 14 - 0.01 && pEnd > 10 + 0.01;
+    assert.equal(overlapsLocked, false, `Placement overlapped locked source slice [10,14]: [${p.sourceStartSec}, ${pEnd}]`);
+  }
+});
+

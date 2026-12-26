@@ -206,6 +206,7 @@ export interface MediaBinItem {
   kind: 'image' | 'video';
   fileName: string;
   fileSize?: number;
+  createdAtMs?: number;
   url: string;
   width: number;
   height: number;
@@ -225,6 +226,7 @@ export interface VisualMediaState {
   kind: 'image' | 'video' | 'generator';
   fileName: string;
   fileSize?: number;
+  createdAtMs?: number;
   url: string;
   width: number;
   height: number;

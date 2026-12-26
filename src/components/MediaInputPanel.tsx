@@ -1,6 +1,7 @@
 import {
   Activity,
   ArrowLeftRight,
+  Calendar,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -25,6 +26,11 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { tFor } from '../i18n';
+import {
+  formatMediaDateFull,
+  formatMediaDateShort,
+  getMediaSortTimestamp,
+} from '../utils/mediaDate';
 import { NumericDraftInput } from './common/NumericDraftInput';
 import {
   AudioTrackState,
@@ -93,6 +99,7 @@ interface MediaInputPanelProps {
   onCreateRandomBeatAutoClip: (cfg: AutoClipGenerateConfig) => void;
   onMoveBinItem: (binItemId: string, direction: -1 | 1) => void;
   onReorderBinItem: (sourceId: string, targetId: string, position: 'before' | 'after') => void;
+  onSortBin?: (mode: 'date_asc' | 'date_desc' | 'name') => void;
   onRemoveBinItem: (binItemId: string) => void;
   onClearBin: () => void;
   onAddGeneratorScene: (
@@ -103,11 +110,16 @@ interface MediaInputPanelProps {
   onInspectClip: (id: string) => void;
   onDuplicateClip?: (id: string) => void;
   onReverseClips: () => void;
+  onSortClipsByDate?: (direction: 'asc' | 'desc') => void;
   onRemoveVisual: (id: string) => void;
   onClearVisuals: () => void;
   onFitClipsToAudio: () => void;
   onFitTrimToClips: () => void;
-  onAutoBeatSyncClips: (mode?: BeatSyncMode, applyMotionAndTrans?: boolean) => void;
+  onAutoBeatSyncClips: (
+    mode?: BeatSyncMode,
+    applyMotionAndTrans?: boolean,
+    analysisModeOverride?: SyncAnalysisMode
+  ) => void;
   trackBpm: number;
   trackBeatGrid: TrackBeatGrid;
   songStructure: TrackStructureAnalysis | null;
@@ -165,6 +177,8 @@ export function MediaInputPanel({
   onSelectClip,
   onInspectClip,
   onReverseClips,
+  onSortBin,
+  onSortClipsByDate,
   onRemoveVisual,
   onClearVisuals,
   onFitClipsToAudio,
@@ -377,8 +391,9 @@ export function MediaInputPanel({
       if (sourceKeys.has(key)) placementsBySource.set(key, (placementsBySource.get(key) ?? 0) + 1);
     }
     const used = placementsBySource.size;
+    const clipsPlaced = [...placementsBySource.values()].reduce((sum, count) => sum + count, 0);
     const extraUses = [...placementsBySource.values()].reduce((sum, count) => sum + Math.max(0, count - 1), 0);
-    return { total: sourceKeys.size, used, extraUses, unused: Math.max(0, sourceKeys.size - used) };
+    return { total: sourceKeys.size, used, clipsPlaced, extraUses, unused: Math.max(0, sourceKeys.size - used) };
   }, [mediaBin, mediaItems]);
 
   const timelineClipsByUrl = useMemo(() => {
@@ -966,11 +981,45 @@ export function MediaInputPanel({
               </div>
 
               {mediaBin.length > 0 && (
-                <p className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-gray-400" aria-live="polite">
-                  <span>{mediaUsageStats.used}/{mediaUsageStats.total} {t.autoClipSourcesUsed}</span>
-                  <span>· {mediaUsageStats.extraUses} {t.autoClipExtraUses}</span>
-                  <span>· {mediaUsageStats.unused} {t.autoClipUnusedSources}</span>
-                </p>
+                <div className="space-y-1.5">
+                  <p className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-gray-400" aria-live="polite">
+                    {mediaUsageStats.clipsPlaced > mediaUsageStats.used && (
+                      <span className="text-amber-300/90">
+                        {mediaUsageStats.clipsPlaced} {t.autoClipClipsPlaced}
+                      </span>
+                    )}
+                    <span>
+                      {mediaUsageStats.clipsPlaced > mediaUsageStats.used ? '· ' : ''}
+                      {mediaUsageStats.used}/{mediaUsageStats.total} {t.autoClipSourcesUsed}
+                    </span>
+                    <span>· {mediaUsageStats.extraUses} {t.autoClipExtraUses}</span>
+                    <span>· {mediaUsageStats.unused} {t.autoClipUnusedSources}</span>
+                  </p>
+                  {mediaBin.length > 1 && onSortBin && (
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <span className="text-[10px] text-gray-500 mr-0.5 inline-flex items-center gap-1">
+                        <Calendar className="w-2.5 h-2.5" aria-hidden="true" />
+                        {t.binSortLabel}:
+                      </span>
+                      {(
+                        [
+                          { id: 'date_asc', label: t.binSortDateAsc },
+                          { id: 'date_desc', label: t.binSortDateDesc },
+                          { id: 'name', label: t.binSortName },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onSortBin(opt.id)}
+                          className="px-1.5 py-0.5 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 hover:text-amber-300 text-[10px] text-gray-300 transition-colors cursor-pointer"
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
 
               {audio?.metadata.embeddedCoverUrl && (
@@ -1122,6 +1171,18 @@ export function MediaInputPanel({
                                       [{(asset.defaultSourceStartSec ?? 0).toFixed(1)}–{(asset.defaultSourceEndSec ?? maxV).toFixed(1)}s]
                                     </span>
                                   )}
+                                {(() => {
+                                  const ts = getMediaSortTimestamp(asset);
+                                  if (ts === undefined) return null;
+                                  return (
+                                    <span
+                                      className="text-gray-500"
+                                      title={formatMediaDateFull(ts, lang)}
+                                    >
+                                      {formatMediaDateShort(ts, lang)}
+                                    </span>
+                                  );
+                                })()}
                                 {isUsed && (
                                   <button
                                     type="button"
@@ -2029,6 +2090,32 @@ export function MediaInputPanel({
                           />
                         </label>
 
+                        {/* Opt-in non-overlapping video slicing (each slice used once only) */}
+                        <div className="pt-0.5 space-y-0.5">
+                          <label
+                            className={`flex items-center justify-between text-[10px] cursor-pointer ${
+                              autoClipCfg.allowReuseWhenExhausted ? 'text-gray-500' : 'text-gray-300'
+                            }`}
+                          >
+                            <span>{t.autoClipVideoSliceOnceLabel}</span>
+                            <input
+                              type="checkbox"
+                              disabled={Boolean(autoClipCfg.allowReuseWhenExhausted)}
+                              checked={Boolean(autoClipCfg.allowVideoSliceOnce)}
+                              onChange={(e) =>
+                                setAutoClipCfg((prev) => ({
+                                  ...prev,
+                                  allowVideoSliceOnce: e.target.checked,
+                                }))
+                              }
+                              className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer disabled:opacity-40"
+                            />
+                          </label>
+                          <p className="text-[9.5px] leading-snug text-gray-500">
+                            {t.autoClipVideoSliceOnceHint}
+                          </p>
+                        </div>
+
                         {/* Optional Exhaustion Reuse (OFF by default: strict 1x usage per slice/photo) */}
                         <label className="flex items-center justify-between text-[10px] text-gray-300 cursor-pointer pt-0.5">
                           <span>{t.autoClipAllowReuseLabel}</span>
@@ -2653,14 +2740,36 @@ export function MediaInputPanel({
                     </>
                   )}
                   {mediaItems.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={onReverseClips}
-                      className="inline-flex items-center gap-1 py-1 px-2.5 rounded border border-[#262B38] bg-[#141821] hover:border-gray-500 text-[11px] font-medium text-gray-300 cursor-pointer whitespace-nowrap"
-                    >
-                      <ArrowLeftRight className="w-3 h-3" aria-hidden="true" />
-                      <span>{t.reverseClipsBtn}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={onReverseClips}
+                        className="inline-flex items-center gap-1 py-1 px-2.5 rounded border border-[#262B38] bg-[#141821] hover:border-gray-500 text-[11px] font-medium text-gray-300 cursor-pointer whitespace-nowrap"
+                      >
+                        <ArrowLeftRight className="w-3 h-3" aria-hidden="true" />
+                        <span>{t.reverseClipsBtn}</span>
+                      </button>
+                      {onSortClipsByDate && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onSortClipsByDate('asc')}
+                            className="inline-flex items-center gap-1 py-1 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 hover:text-amber-300 text-[11px] font-medium text-gray-300 cursor-pointer whitespace-nowrap"
+                          >
+                            <Calendar className="w-3 h-3" aria-hidden="true" />
+                            <span>{t.timelineSortDateAsc}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSortClipsByDate('desc')}
+                            className="inline-flex items-center gap-1 py-1 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 hover:text-amber-300 text-[11px] font-medium text-gray-300 cursor-pointer whitespace-nowrap"
+                          >
+                            <Calendar className="w-3 h-3" aria-hidden="true" />
+                            <span>{t.timelineSortDateDesc}</span>
+                          </button>
+                        </>
+                      )}
+                    </>
                   )}
                 </div>
               )}
