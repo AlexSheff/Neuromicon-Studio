@@ -201,6 +201,29 @@ export interface AudioTrackState {
   };
 }
 
+export type MediaRoleTag = 'hero' | 'intro' | 'drop' | 'outro' | 'hide';
+
+export interface VideoMotionSegment {
+  startSec: number;
+  endSec: number;
+  motionEnergy: number; // 0..1
+  brightness: number; // 0..1
+  isFlatOrBlack: boolean;
+}
+
+export interface MediaVisualAnalysis {
+  analyzedAt: number;
+  brightness: number; // 0..1 mean luminance
+  contrast: number; // 0..1 luminance spread
+  saturation: number; // 0..1 mean saturation
+  dominantHue: number; // 0..360 deg
+  sharpness: number; // 0..1 normalized edge energy
+  motionEnergy: number; // 0..1 (0 for images, inter-frame delta for videos)
+  isFlatOrBlack: boolean;
+  aHash64: string; // 16-char lowercase hex 8x8 perceptual hash
+  segments?: VideoMotionSegment[];
+}
+
 export interface MediaBinItem {
   id: string;
   kind: 'image' | 'video';
@@ -219,6 +242,8 @@ export interface MediaBinItem {
   defaultPlaybackRate?: number;
   defaultTransitionOut?: SlideTransitionType;
   defaultClipAudioMuted?: boolean;
+  roleTag?: MediaRoleTag;
+  visualAnalysis?: MediaVisualAnalysis;
 }
 
 export interface VisualMediaState {

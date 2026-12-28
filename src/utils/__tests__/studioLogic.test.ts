@@ -30,6 +30,7 @@ import {
   packTimelineLanes,
   pickAutoReplacementForTimelineClip,
   planAutoClipsAroundLocked,
+  planSectionRegeneration,
   resizeManualClipDuration,
   resolveActiveSlideshowSlice,
   resolveCalibratedBeatGrid,
@@ -38,12 +39,33 @@ import {
   resolveSlideshowBeatCuts,
   snapTimeToBeat,
 } from '../audioAnalyzer';
+import {
+  computeBufferRmsGain,
+  computeClipAudioEnvelope,
+  computeNormalizedPreviewClipVolume,
+  resolveClipAudioFadeSec,
+} from '../clipAudioMix';
+import { runExportPreflightCheck } from '../exportPreflight';
 import { parseID3Tags } from '../id3Parser';
 import {
   compareMediaByCreatedDate,
   parseDateFromFileName,
   parseJpegExifDateMsFromBytes,
+  parseMp4CreationTimeMsFromBytes,
 } from '../mediaDate';
+import {
+  computeMotionEnergyBetweenRgba,
+  computeVisualMetricsFromRgba,
+  findNearDuplicateGroups,
+  hammingDistanceHex64,
+  pickBestSourceStartFromAnalysis,
+} from '../mediaVisualAnalyzer';
+import {
+  buildThumbnailCacheKey,
+  clearMemoryThumbnailCache,
+  getMemoryThumbnail,
+  setCachedThumbnail,
+} from '../thumbnailCache';
 import {
   DEFAULT_CLIP_TRANSFORM,
   DEFAULT_STUDIO_CONFIG,
@@ -4319,4 +4341,315 @@ test('allowVideoSliceOnce toggles between whole-file-once default and non-overla
     assert.equal(overlapsLocked, false, `Placement overlapped locked source slice [10,14]: [${p.sourceStartSec}, ${pEnd}]`);
   }
 });
+
+test('parseMp4CreationTimeMsFromBytes decodes version 0 and version 1 moov->mvhd creation_time', () => {
+  const mp4EpochOffset = 2082844800;
+  const targetUnixSec = Math.floor(Date.UTC(2025, 6, 15, 14, 30, 0) / 1000);
+  const mp4Sec = targetUnixSec + mp4EpochOffset;
+
+  // Version 0 (32-bit creation_time)
+  const buf0 = new Uint8Array(8 + 8 + 12);
+  const v0 = new DataView(buf0.buffer);
+  v0.setUint32(0, buf0.byteLength, false);
+  buf0.set([0x6d, 0x6f, 0x6f, 0x76], 4); // moov
+  v0.setUint32(8, 20, false);
+  buf0.set([0x6d, 0x76, 0x68, 0x64], 12); // mvhd
+  v0.setUint8(16, 0); // version 0
+  v0.setUint32(20, mp4Sec, false);
+  assert.equal(parseMp4CreationTimeMsFromBytes(buf0), targetUnixSec * 1000);
+
+  // Version 1 (64-bit creation_time)
+  const buf1 = new Uint8Array(8 + 8 + 20);
+  const v1 = new DataView(buf1.buffer);
+  v1.setUint32(0, buf1.byteLength, false);
+  buf1.set([0x6d, 0x6f, 0x6f, 0x76], 4); // moov
+  v1.setUint32(8, 28, false);
+  buf1.set([0x6d, 0x76, 0x68, 0x64], 12); // mvhd
+  v1.setUint8(16, 1); // version 1
+  v1.setUint32(20, 0, false); // hi
+  v1.setUint32(24, mp4Sec, false); // lo
+  assert.equal(parseMp4CreationTimeMsFromBytes(buf1), targetUnixSec * 1000);
+
+  // Bogus 0 timestamp returns undefined
+  v0.setUint32(20, 0, false);
+  assert.equal(parseMp4CreationTimeMsFromBytes(buf0), undefined);
+});
+
+test('mediaVisualAnalyzer computes metrics, motion delta, perceptual duplicates, and best video slice', () => {
+  const w = 16;
+  const h = 16;
+  const brightHalf = new Uint8ClampedArray(w * h * 4);
+  const darkFrame = new Uint8ClampedArray(w * h * 4);
+  const brightShifted = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const isBright = x < w / 2;
+      brightHalf[idx] = isBright ? 240 : 20;
+      brightHalf[idx + 1] = isBright ? 100 : 20;
+      brightHalf[idx + 2] = isBright ? 40 : 20;
+      brightHalf[idx + 3] = 255;
+
+      darkFrame[idx] = 4;
+      darkFrame[idx + 1] = 4;
+      darkFrame[idx + 2] = 4;
+      darkFrame[idx + 3] = 255;
+
+      // Nearly identical to brightHalf (slight noise)
+      brightShifted[idx] = isBright ? 235 : 24;
+      brightShifted[idx + 1] = isBright ? 98 : 22;
+      brightShifted[idx + 2] = isBright ? 42 : 24;
+      brightShifted[idx + 3] = 255;
+    }
+  }
+
+  const m1 = computeVisualMetricsFromRgba(brightHalf, w, h);
+  const m2 = computeVisualMetricsFromRgba(brightShifted, w, h);
+  const mDark = computeVisualMetricsFromRgba(darkFrame, w, h);
+
+  assert.equal(m1.isFlatOrBlack, false);
+  assert.equal(mDark.isFlatOrBlack, true);
+  assert.equal(m1.aHash64.length, 16);
+  assert.ok(hammingDistanceHex64(m1.aHash64, m2.aHash64) <= 2);
+  assert.ok(computeMotionEnergyBetweenRgba(brightHalf, darkFrame) > 0.35);
+  assert.equal(computeMotionEnergyBetweenRgba(brightHalf, brightHalf), 0);
+
+  const dupMap = findNearDuplicateGroups([
+    { id: 'img-a', kind: 'image', visualAnalysis: m1 },
+    { id: 'img-b', kind: 'image', visualAnalysis: m2 },
+    { id: 'img-black', kind: 'image', visualAnalysis: mDark },
+    { id: 'vid-same-hash', kind: 'video', visualAnalysis: m1 },
+  ]);
+  assert.deepEqual(dupMap.get('img-a'), ['img-b']);
+  assert.deepEqual(dupMap.get('img-b'), ['img-a']);
+  assert.equal(dupMap.has('img-black'), false);
+  assert.equal(dupMap.has('vid-same-hash'), false);
+
+  const analysis = {
+    analyzedAt: Date.now(),
+    brightness: 0.5,
+    contrast: 0.5,
+    saturation: 0.4,
+    dominantHue: 30,
+    sharpness: 0.5,
+    motionEnergy: 0.5,
+    isFlatOrBlack: false,
+    aHash64: m1.aHash64,
+    segments: [
+      { startSec: 0, endSec: 5, motionEnergy: 0.05, brightness: 0.02, isFlatOrBlack: true },
+      { startSec: 5, endSec: 12, motionEnergy: 0.15, brightness: 0.45, isFlatOrBlack: false },
+      { startSec: 12, endSec: 20, motionEnergy: 0.92, brightness: 0.65, isFlatOrBlack: false },
+    ],
+  };
+  assert.equal(pickBestSourceStartFromAnalysis(analysis, 0, 20, 3, 0.9), 12);
+  assert.equal(pickBestSourceStartFromAnalysis(analysis, 0, 20, 3, 0.15), 5);
+});
+
+test('auto-clip respects roleTag hide, planSectionRegeneration preserves outside clips, and exportPreflight reports real issues', () => {
+  const binItems: MediaBinItem[] = [
+    {
+      id: 'hidden-1',
+      kind: 'image',
+      fileName: 'skip.jpg',
+      url: 'blob:skip',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+      roleTag: 'hide',
+    },
+    {
+      id: 'pic-1',
+      kind: 'image',
+      fileName: 'a.jpg',
+      url: 'blob:a',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    },
+    {
+      id: 'pic-2',
+      kind: 'image',
+      fileName: 'b.jpg',
+      url: 'blob:b',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    },
+    {
+      id: 'pic-3',
+      kind: 'image',
+      fileName: 'c.jpg',
+      url: 'blob:c',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    },
+  ];
+  const beatGrid = {
+    bpm: 120,
+    exactBpm: 120,
+    beatSec: 0.5,
+    beats: Array.from({ length: 41 }, (_, i) => i * 0.5),
+    downbeatOffset: 0,
+  };
+  const plan = generateAutoClipPlan(binItems, beatGrid, [], 0, 12, {
+    strictSingleUse: true,
+    variationSeed: 1,
+    hasAudio: true,
+  });
+  assert.equal(plan.some((p) => p.binItemId === 'hidden-1'), false);
+
+  const existing: VisualMediaState[] = [
+    { ...makeClip('keep-start', 4), id: 'keep-start', kind: 'image', url: 'blob:a', fileName: 'a.jpg', startSec: 0 },
+    { ...makeClip('replace-mid', 4), id: 'replace-mid', kind: 'image', url: 'blob:b', fileName: 'b.jpg', startSec: 4 },
+    { ...makeClip('keep-end', 4), id: 'keep-end', kind: 'image', url: 'blob:c', fileName: 'c.jpg', startSec: 8 },
+  ];
+  const regen = planSectionRegeneration(
+    existing,
+    binItems,
+    beatGrid,
+    [],
+    0,
+    4,
+    8,
+    {
+      mode: 'auto_rhythm',
+      rhythm: 'auto',
+      transitionStyle: 'musical',
+      motionLevel: 'gentle',
+      targetMode: 'replace',
+      minClipSec: 1.5,
+      maxClipSec: 4,
+      targetDurationSec: null,
+      avoidAdjacentRepeat: true,
+      shuffleOrder: true,
+      excludeEdgeSec: 0,
+      allowReuseWhenExhausted: false,
+      variationSeed: 5,
+    },
+    { hasAudio: true }
+  );
+  assert.deepEqual(
+    regen.preservedClips.map((c) => c.id),
+    ['keep-start', 'keep-end']
+  );
+  assert.ok(regen.placements.length >= 1);
+  assert.equal(regen.placements[0].binItemId, 'pic-2');
+
+  const preflight = runExportPreflightCheck(
+    [
+      { ...makeClip('g1', 3), id: 'g1', kind: 'image', url: 'blob:g', fileName: 'g.jpg', width: 640, height: 360, startSec: 0 },
+      { ...makeClip('g2', 3), id: 'g2', kind: 'image', url: 'blob:g', fileName: 'g.jpg', width: 640, height: 360, startSec: 5 },
+    ],
+    [],
+    { ...DEFAULT_STUDIO_CONFIG, slideshowMode: 'manual', aspectMode: '16:9' },
+    { hasMasterAudio: true, clipDurationSec: 10 }
+  );
+  const codes = preflight.issues.map((i) => i.code);
+  assert.ok(codes.includes('timeline_gaps'));
+  assert.ok(codes.includes('low_res_upscale'));
+  assert.ok(codes.includes('adjacent_repeat'));
+});
+
+test('clipAudioMix computes smooth anti-click fades, short-clip clamping, and sparse RMS loudness normalization', () => {
+  // Smooth boundary fades on a normal 2s clip
+  assert.equal(resolveClipAudioFadeSec(2), 0.08);
+  assert.equal(computeClipAudioEnvelope(0, 2), 0);
+  assert.ok(Math.abs(computeClipAudioEnvelope(0.04, 2) - 0.5) < 0.02);
+  assert.equal(computeClipAudioEnvelope(1, 2), 1);
+  assert.ok(Math.abs(computeClipAudioEnvelope(1.96, 2) - 0.5) < 0.02);
+  assert.equal(computeClipAudioEnvelope(2, 2), 0);
+
+  // Ultra-short clip clamps fade to 25% of duration so midpoint stays full level
+  assert.equal(resolveClipAudioFadeSec(0.12), 0.03);
+  assert.equal(computeClipAudioEnvelope(0.06, 0.12), 1);
+
+  // Sparse RMS normalization boosts quiet audio (clamped <= 2.0) and attenuates loud audio (>= 0.25)
+  const makeConstBuf = (amp: number) => {
+    const sr = 1000;
+    const data = new Float32Array(1000).fill(amp);
+    return {
+      numberOfChannels: 1,
+      duration: 1,
+      sampleRate: sr,
+      length: data.length,
+      getChannelData: () => data,
+    };
+  };
+  const quietGain = computeBufferRmsGain(makeConstBuf(0.08), 0, 1, 0.16);
+  assert.ok(Math.abs(quietGain - 2.0) < 0.01);
+  const loudGain = computeBufferRmsGain(makeConstBuf(0.64), 0, 1, 0.16);
+  assert.ok(Math.abs(loudGain - 0.25) < 0.01);
+  const silentGain = computeBufferRmsGain(makeConstBuf(0.001), 0, 1, 0.16);
+  assert.equal(silentGain, 1);
+
+  // Preview volume combines clipVolume * normGain * env * monitorLevel safely clamped to [0..1]
+  assert.equal(
+    computeNormalizedPreviewClipVolume({
+      clipVolume: 0.8,
+      monitorLevel: 0.5,
+      localOffsetSec: 0,
+      segDurSec: 2,
+      normGain: 1.2,
+    }),
+    0
+  );
+  const midVol = computeNormalizedPreviewClipVolume({
+    clipVolume: 0.8,
+    monitorLevel: 0.5,
+    localOffsetSec: 1,
+    segDurSec: 2,
+    normGain: 1.25,
+  });
+  assert.ok(Math.abs(midVol - 0.5) < 0.01);
+  const clampedVol = computeNormalizedPreviewClipVolume({
+    clipVolume: 1.5,
+    monitorLevel: 1,
+    localOffsetSec: 1,
+    segDurSec: 2,
+    normGain: 2.0,
+  });
+  assert.equal(clampedVol, 1);
+});
+
+test('thumbnailCache produces deterministic collision-free keys and caches data URLs in memory when IndexedDB is unavailable', async () => {
+  clearMemoryThumbnailCache();
+  const k1 = buildThumbnailCacheKey({
+    kind: 'video',
+    fileName: 'clip.mp4',
+    fileSize: 1024000,
+    width: 1920,
+    height: 1080,
+    videoDuration: 12.34,
+  });
+  const k2 = buildThumbnailCacheKey({
+    kind: 'video',
+    fileName: 'clip.mp4',
+    fileSize: 1024000,
+    width: 1920,
+    height: 1080,
+    videoDuration: 12.34,
+  });
+  const k3 = buildThumbnailCacheKey({
+    kind: 'video',
+    fileName: 'clip.mp4',
+    fileSize: 2048000,
+    width: 1920,
+    height: 1080,
+    videoDuration: 12.34,
+  });
+  assert.equal(k1, k2);
+  assert.notEqual(k1, k3);
+  assert.equal(getMemoryThumbnail(k1), null);
+
+  await setCachedThumbnail(k1, 'data:image/jpeg;base64,AAAA');
+  assert.equal(getMemoryThumbnail(k1), 'data:image/jpeg;base64,AAAA');
+
+  // Rejects non-image payloads
+  await setCachedThumbnail(k3, 'javascript:alert(1)');
+  assert.equal(getMemoryThumbnail(k3), null);
+  clearMemoryThumbnailCache();
+});
+
+
 

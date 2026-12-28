@@ -1,28 +1,20 @@
 import {
   Activity,
-  ArrowLeftRight,
   Calendar,
   ChevronDown,
   ChevronUp,
-  Copy,
-  Download,
   Eye,
   Film,
   GripVertical,
   Image as ImageIcon,
-  Layers,
-  Music,
   Orbit,
   Plus,
-  RotateCcw,
   Scissors,
-  Shuffle,
+  Search,
   SlidersHorizontal,
-  Sparkles,
   Subtitles,
   Trash2,
   Upload,
-  Volume2,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { tFor } from '../i18n';
@@ -31,7 +23,9 @@ import {
   formatMediaDateShort,
   getMediaSortTimestamp,
 } from '../utils/mediaDate';
+import { findNearDuplicateGroups } from '../utils/mediaVisualAnalyzer';
 import { NumericDraftInput } from './common/NumericDraftInput';
+import { VideoThumb } from './common/VideoThumb';
 import {
   AudioTrackState,
   BeatGridMode,
@@ -39,10 +33,9 @@ import {
   GeneratorEffectId,
   Language,
   MediaBinItem,
-  MediaFramingMode,
+  MediaRoleTag,
   OverlayLayer,
   SlideTransitionType,
-  SlideshowMode,
   StudioConfig,
   SubtitleCue,
   SyncAnalysisMode,
@@ -52,16 +45,9 @@ import {
 import {
   AUTO_CLIP_PRESETS,
   AutoClipGenerateConfig,
-  AutoClipMediaPriority,
-  AutoClipMode,
-  AutoClipMotionLevel,
   AutoClipPresetId,
-  AutoClipRhythm,
-  AutoClipTargetMode,
-  AutoClipTransitionStyle,
   computeTapTempoBpm,
   DEFAULT_AUTO_CLIP_CONFIG,
-  getDefaultBoundsForAutoClipRhythm,
   getMediaContentSignature,
   getNormalizedManualClipIntervals,
   getTimelineSpanSec,
@@ -71,6 +57,10 @@ import {
 } from '../utils/audioAnalyzer';
 import { GENERATOR_EFFECTS } from '../utils/presets';
 import { MediaPreviewModal } from './MediaPreviewModal';
+import { AutoClipGeneratorBox } from './media/AutoClipGeneratorBox';
+import { MediaAudioSection } from './media/MediaAudioSection';
+import { MediaLayersTab } from './media/MediaLayersTab';
+import { MediaTimingTab } from './media/MediaTimingTab';
 
 type MediaPanelTab = 'media' | 'layers' | 'timing';
 
@@ -100,6 +90,9 @@ interface MediaInputPanelProps {
   onMoveBinItem: (binItemId: string, direction: -1 | 1) => void;
   onReorderBinItem: (sourceId: string, targetId: string, position: 'before' | 'after') => void;
   onSortBin?: (mode: 'date_asc' | 'date_desc' | 'name') => void;
+  onAnalyzeVideos?: () => void;
+  onStopVideoAnalysis?: () => void;
+  videoAnalysisProgress?: { running: boolean; done: number; total: number };
   onRemoveBinItem: (binItemId: string) => void;
   onClearBin: () => void;
   onAddGeneratorScene: (
@@ -178,6 +171,9 @@ export function MediaInputPanel({
   onInspectClip,
   onReverseClips,
   onSortBin,
+  onAnalyzeVideos,
+  onStopVideoAnalysis,
+  videoAnalysisProgress,
   onSortClipsByDate,
   onRemoveVisual,
   onClearVisuals,
@@ -225,6 +221,8 @@ export function MediaInputPanel({
   const [previewBinId, setPreviewBinId] = useState<string | null>(null);
   const [draggingBinId, setDraggingBinId] = useState<string | null>(null);
   const [binDropTarget, setBinDropTarget] = useState<{ id: string; position: 'before' | 'after' } | null>(null);
+  const [binSearch, setBinSearch] = useState('');
+  const [binFilter, setBinFilter] = useState<'all' | 'image' | 'video' | 'unused' | 'duplicates'>('all');
   const [autoClipCfg, setAutoClipCfg] = useState<AutoClipGenerateConfig>(DEFAULT_AUTO_CLIP_CONFIG);
   const [autoSettingsOpen, setAutoSettingsOpen] = useState(false);
   const [variationTake, setVariationTake] = useState(1);
@@ -396,6 +394,12 @@ export function MediaInputPanel({
     return { total: sourceKeys.size, used, clipsPlaced, extraUses, unused: Math.max(0, sourceKeys.size - used) };
   }, [mediaBin, mediaItems]);
 
+  const nearDuplicateMap = useMemo(() => findNearDuplicateGroups(mediaBin), [mediaBin]);
+  const unanalyzedVideoCount = useMemo(
+    () => mediaBin.filter((b) => b.kind === 'video' && !b.visualAnalysis).length,
+    [mediaBin]
+  );
+
   const timelineClipsByUrl = useMemo(() => {
     const map = new Map<string, VisualMediaState[]>();
     for (const clip of mediaItems) {
@@ -556,347 +560,35 @@ export function MediaInputPanel({
       <div className="flex-1 overflow-y-auto divide-y divide-[#262B38]">
         {panelTab === 'media' && (
           <>
-            {/* Audio Track */}
-            <section className="p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-gray-100 flex items-center gap-1.5">
-                  <Music className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                  <span>{t.audioSectionTitle}</span>
-                </h2>
-                {audio && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => audioInputRef.current?.click()}
-                      className="text-[11px] font-medium text-amber-400 hover:text-amber-300 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {t.replaceAudio}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onRemoveAudio}
-                      title={t.removeAudio}
-                      aria-label={t.removeAudio}
-                      className="p-1 rounded text-gray-400 hover:text-rose-400 transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <input
-                ref={audioInputRef}
-                type="file"
-                accept="audio/*,video/mp4,video/webm,video/quicktime,.mp3,.wav,.flac,.ogg,.m4a,.mp4,.mov,.webm,.aac"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) onAudioFile(f);
-                  e.target.value = '';
-                }}
-              />
-
-              {!audio ? (
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => audioInputRef.current?.click()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') audioInputRef.current?.click();
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setAudioDragOver(true);
-                  }}
-                  onDragLeave={() => setAudioDragOver(false)}
-                  onDrop={handleAudioDrop}
-                  className={`rounded-lg border border-dashed p-3.5 text-center cursor-pointer transition-colors ${
-                    audioDragOver
-                      ? 'border-amber-400 bg-amber-500/10'
-                      : 'border-[#323849] bg-[#141821] hover:border-gray-500'
-                  }`}
-                >
-                  <Upload className="w-4 h-4 mx-auto mb-1.5 text-gray-400" aria-hidden="true" />
-                  <p className="text-xs font-medium text-gray-200">
-                    {isLoadingAudio ? '...' : t.audioDropTitle}
-                  </p>
-                  <p className="text-[10px] text-gray-500 mt-0.5">{t.audioDropHint}</p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <div className="rounded-lg border border-[#262B38] bg-[#141821] p-2.5 space-y-1">
-                    <p className="text-xs font-semibold text-gray-100 truncate" title={audio.fileName}>
-                      {audio.fileName}
-                    </p>
-                    <p className="text-[10px] text-gray-400 font-mono tabular-nums">
-                      {formatSec(audio.duration)} · {(audio.sampleRate / 1000).toFixed(1)} kHz ·{' '}
-                      {audio.numberOfChannels}ch
-                      {audio.isSyntheticDemo ? ` · ${t.audioSyntheticNote}` : ''}
-                    </p>
-                  </div>
-
-                  {/* Audio Beat Extraction & Calibration Box */}
-                  <div className="rounded-lg border border-cyan-500/30 bg-[#121722] p-2 space-y-2">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setBeatCalibOpen((v) => !v)}
-                        title={t.beatCalibToggleTitle}
-                        className="flex items-center gap-1.5 min-w-0 text-left cursor-pointer"
-                      >
-                        <Activity className="w-3.5 h-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
-                        <span className="text-[11px] font-semibold text-cyan-200 truncate">
-                          {t.beatCalibTitle}
-                        </span>
-                      </button>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <span className="px-1.5 py-0.5 rounded bg-[#0B0D11] border border-[#262B38] text-[10px] font-mono tabular-nums text-amber-300">
-                          {activeDisplayBpm > 0 ? `${activeDisplayBpm} ${t.detectedBpmLabel}` : '—'} ·{' '}
-                          {trackBeatGrid.beats.length}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={onToggleMetronome}
-                          title={t.beatCalibMetronomeHint}
-                          aria-pressed={Boolean(config.beatMetronomeEnabled)}
-                          className={`px-1.5 py-0.5 rounded border text-[10px] font-medium flex items-center gap-1 cursor-pointer transition-colors ${
-                            config.beatMetronomeEnabled
-                              ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                              : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:text-gray-200'
-                          }`}
-                        >
-                          <Volume2 className="w-3 h-3" aria-hidden="true" />
-                          <span>{t.beatCalibMetronomeBtn}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setBeatCalibOpen((v) => !v)}
-                          title={t.beatCalibToggleTitle}
-                          aria-expanded={beatCalibOpen}
-                          className={`p-1 rounded border text-[10px] cursor-pointer ${
-                            beatCalibOpen
-                              ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-200'
-                              : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:text-gray-200'
-                          }`}
-                        >
-                          <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {beatCalibOpen && (
-                      <div className="space-y-2 pt-1 border-t border-[#1F2636]">
-                        {/* Beat Grid Mode */}
-                        <div className="grid grid-cols-3 gap-1">
-                          {(
-                            [
-                              { id: 'auto', label: t.beatCalibModeAuto },
-                              { id: 'strict_bpm', label: t.beatCalibModeStrict },
-                              { id: 'custom_bpm', label: t.beatCalibModeCustom },
-                            ] as { id: BeatGridMode; label: string }[]
-                          ).map((gm) => (
-                            <button
-                              key={gm.id}
-                              type="button"
-                              onClick={() => {
-                                if (gm.id === 'custom_bpm' && (config.manualBpm ?? 0) < 40) {
-                                  onUpdateConfig({
-                                    beatGridMode: 'custom_bpm',
-                                    manualBpm: Math.max(45, Math.min(220, activeDisplayBpm || 120)),
-                                  });
-                                } else {
-                                  onUpdateConfig({ beatGridMode: gm.id });
-                                }
-                              }}
-                              className={`py-1 px-1 rounded border text-[9.5px] font-medium cursor-pointer truncate ${
-                                activeBeatGridMode === gm.id
-                                  ? 'border-cyan-400/90 bg-cyan-500/20 text-cyan-200'
-                                  : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:border-gray-500 hover:text-gray-200'
-                              }`}
-                            >
-                              {gm.label}
-                            </button>
-                          ))}
-                        </div>
-
-                        {/* Manual BPM / x0.5 / x2 / Tap Tempo */}
-                        <div className="flex items-center gap-1">
-                          <div className="flex-1 min-w-0">
-                            <NumericDraftInput
-                              value={activeDisplayBpm > 0 ? activeDisplayBpm : 120}
-                              min={45}
-                              max={220}
-                              step={0.5}
-                              decimals={1}
-                              ariaLabel={t.beatCalibManualBpmLabel}
-                              onCommit={(val) =>
-                                onUpdateConfig({
-                                  beatGridMode: 'custom_bpm',
-                                  manualBpm: Number(val.toFixed(1)),
-                                })
-                              }
-                              className="w-full rounded bg-[#0E1016] border border-[#262B38] px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-amber-300"
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const base = activeDisplayBpm > 0 ? activeDisplayBpm : 120;
-                              const next = Math.max(45, Number((base / 2).toFixed(1)));
-                              onUpdateConfig({ beatGridMode: 'custom_bpm', manualBpm: next });
-                            }}
-                            className="px-1.5 py-1 rounded border border-[#262B38] bg-[#0E1016] hover:border-cyan-500/60 text-[10px] font-mono text-gray-300 hover:text-cyan-200 cursor-pointer"
-                          >
-                            ÷2
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const base = activeDisplayBpm > 0 ? activeDisplayBpm : 120;
-                              const next = Math.min(220, Number((base * 2).toFixed(1)));
-                              onUpdateConfig({ beatGridMode: 'custom_bpm', manualBpm: next });
-                            }}
-                            className="px-1.5 py-1 rounded border border-[#262B38] bg-[#0E1016] hover:border-cyan-500/60 text-[10px] font-mono text-gray-300 hover:text-cyan-200 cursor-pointer"
-                          >
-                            ×2
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleTapTempo}
-                            title={t.beatCalibTapHint}
-                            className={`px-2 py-1 rounded border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
-                              tapCount > 0
-                                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                                : 'border-cyan-500/45 bg-cyan-500/12 hover:bg-cyan-500/20 text-cyan-200'
-                            }`}
-                          >
-                            {tapCount > 0 ? `${t.beatCalibTapBtn} (${tapCount})` : t.beatCalibTapBtn}
-                          </button>
-                        </div>
-
-                        {/* Grid Phase Nudge & Beat 1 Alignment */}
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[10px]">
-                            <span className="text-gray-400">{t.beatCalibOffsetLabel}</span>
-                            <button
-                              type="button"
-                              onClick={() => onUpdateConfig({ beatOffsetSec: 0 })}
-                              className="font-mono tabular-nums text-cyan-300 hover:text-amber-300 cursor-pointer"
-                            >
-                              {beatOffsetMs >= 0 ? `+${beatOffsetMs}ms` : `${beatOffsetMs}ms`}
-                            </button>
-                          </div>
-                          <div className="grid grid-cols-4 gap-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateConfig({
-                                  beatOffsetSec: Number(
-                                    Math.max(-2, (config.beatOffsetSec ?? 0) - 0.02).toFixed(3)
-                                  ),
-                                })
-                              }
-                              className="py-1 px-1 rounded border border-[#262B38] bg-[#0E1016] hover:border-cyan-500/60 text-[10px] font-mono text-gray-300 cursor-pointer"
-                            >
-                              -20ms
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateConfig({
-                                  beatOffsetSec: Number(
-                                    Math.min(2, (config.beatOffsetSec ?? 0) + 0.02).toFixed(3)
-                                  ),
-                                })
-                              }
-                              className="py-1 px-1 rounded border border-[#262B38] bg-[#0E1016] hover:border-cyan-500/60 text-[10px] font-mono text-gray-300 cursor-pointer"
-                            >
-                              +20ms
-                            </button>
-                            <button
-                              type="button"
-                              onClick={onSetBeat1AtPlayhead}
-                              title={`${t.beatCalibSetBeat1Hint} (${Math.max(0, currentTime - config.trimStart).toFixed(2)}s)`}
-                              className="py-1 px-1 rounded border border-amber-500/55 bg-amber-500/12 hover:bg-amber-500/25 text-[9.5px] font-semibold text-amber-200 cursor-pointer truncate"
-                            >
-                              {t.beatCalibSetBeat1Btn}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateConfig({
-                                  beatDownbeatShift: (((config.beatDownbeatShift ?? 0) + 1) % 4) as
-                                    | 0
-                                    | 1
-                                    | 2
-                                    | 3,
-                                })
-                              }
-                              title={t.beatCalibDownbeatHint}
-                              className="py-1 px-1 rounded border border-[#262B38] bg-[#0E1016] hover:border-cyan-500/60 text-[9.5px] font-mono text-cyan-200 cursor-pointer truncate"
-                            >
-                              {t.beatCalibDownbeatBtn} {downbeatIdx + 1}/4
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Sensitivity & Extract / Reset */}
-                        <div className="space-y-1">
-                          <div className="flex justify-between text-[10px]">
-                            <span className="text-gray-400">{t.beatCalibSensitivityLabel}</span>
-                            <span className="font-mono tabular-nums text-gray-200">
-                              {config.beatSensitivity.toFixed(2)}×
-                            </span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0.6}
-                            max={2.2}
-                            step={0.05}
-                            value={config.beatSensitivity}
-                            onChange={(e) =>
-                              onUpdateConfig({ beatSensitivity: Number(e.target.value) })
-                            }
-                            className="w-full studio-slider"
-                          />
-                        </div>
-
-                        <div className="flex items-center gap-1 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={onReextractAudioBeats}
-                            title={t.beatCalibExtractHint}
-                            className="flex-1 py-1 px-2 rounded border border-cyan-500/45 bg-cyan-500/12 hover:bg-cyan-500/20 text-[10px] font-medium text-cyan-200 cursor-pointer flex items-center justify-center gap-1"
-                          >
-                            <Activity className="w-3 h-3" aria-hidden="true" />
-                            <span>{t.beatCalibExtractBtn}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={onResetBeatCalibration}
-                            className="py-1 px-2 rounded border border-[#262B38] bg-[#0E1016] hover:border-gray-500 text-[10px] text-gray-300 cursor-pointer flex items-center gap-1"
-                          >
-                            <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
-                            <span>{t.beatCalibResetBtn}</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={onLoadDemoBeat}
-                disabled={isLoadingAudio}
-                className="w-full py-1.5 px-3 rounded-md border border-[#262B38] bg-[#161A24] hover:bg-[#1D2230] text-xs font-medium text-gray-200 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                <span>{t.loadDemoBeat}</span>
-              </button>
-            </section>
+            <MediaAudioSection
+              t={t}
+              audio={audio}
+              config={config}
+              isLoadingAudio={isLoadingAudio}
+              trackBeatGrid={trackBeatGrid}
+              currentTime={currentTime}
+              activeBeatGridMode={activeBeatGridMode}
+              activeDisplayBpm={activeDisplayBpm}
+              beatOffsetMs={beatOffsetMs}
+              downbeatIdx={downbeatIdx}
+              beatCalibOpen={beatCalibOpen}
+              setBeatCalibOpen={setBeatCalibOpen}
+              audioDragOver={audioDragOver}
+              setAudioDragOver={setAudioDragOver}
+              audioInputRef={audioInputRef}
+              tapCount={tapCount}
+              formatSec={formatSec}
+              handleAudioDrop={handleAudioDrop}
+              handleTapTempo={handleTapTempo}
+              onAudioFile={onAudioFile}
+              onRemoveAudio={onRemoveAudio}
+              onLoadDemoBeat={onLoadDemoBeat}
+              onSetBeat1AtPlayhead={onSetBeat1AtPlayhead}
+              onReextractAudioBeats={onReextractAudioBeats}
+              onResetBeatCalibration={onResetBeatCalibration}
+              onToggleMetronome={onToggleMetronome}
+              onUpdateConfig={onUpdateConfig}
+            />
 
             {/* Media Library / Bin (Uploads never auto-shift timeline) */}
             <section className="p-3.5 space-y-2.5">
@@ -1019,6 +711,69 @@ export function MediaInputPanel({
                       ))}
                     </div>
                   )}
+
+                  {/* Search, filter chips & lightweight video motion analysis */}
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="relative">
+                      <Search
+                        className="w-3 h-3 text-gray-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={binSearch}
+                        onChange={(e) => setBinSearch(e.target.value)}
+                        placeholder={t.binSearchPlaceholder}
+                        className="w-full pl-6 pr-2 py-1 rounded border border-[#262B38] bg-[#141821] text-[10.5px] text-gray-200 placeholder:text-gray-500 focus:outline-none focus:border-amber-500/60"
+                      />
+                    </div>
+                    <div className="flex items-center flex-wrap gap-1">
+                      {(
+                        [
+                          { id: 'all', label: t.binFilterAll },
+                          { id: 'image', label: t.binFilterPhotos },
+                          { id: 'video', label: t.binFilterVideos },
+                          { id: 'unused', label: t.binFilterUnused },
+                          ...(nearDuplicateMap.size > 0
+                            ? [{ id: 'duplicates' as const, label: `${t.binFilterDuplicates} (${nearDuplicateMap.size})` }]
+                            : []),
+                        ] as const
+                      ).map((flt) => (
+                        <button
+                          key={flt.id}
+                          type="button"
+                          onClick={() => setBinFilter(flt.id)}
+                          className={`px-1.5 py-0.5 rounded border text-[9.5px] transition-colors cursor-pointer ${
+                            binFilter === flt.id
+                              ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
+                              : 'border-[#262B38] bg-[#141821] text-gray-400 hover:text-gray-200'
+                          }`}
+                        >
+                          {flt.label}
+                        </button>
+                      ))}
+                      {(unanalyzedVideoCount > 0 || videoAnalysisProgress?.running) && onAnalyzeVideos && (
+                        videoAnalysisProgress?.running ? (
+                          <button
+                            type="button"
+                            onClick={onStopVideoAnalysis}
+                            className="ml-auto px-1.5 py-0.5 rounded border border-cyan-500/50 bg-cyan-500/15 text-[9.5px] text-cyan-200 cursor-pointer"
+                          >
+                            {t.binAnalyzingProgress} {videoAnalysisProgress.done}/{videoAnalysisProgress.total} · {t.binAnalyzeStopBtn}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={onAnalyzeVideos}
+                            className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-[9.5px] text-cyan-300 cursor-pointer"
+                          >
+                            <Activity className="w-2.5 h-2.5" aria-hidden="true" />
+                            <span>{t.binAnalyzeBtn} ({unanalyzedVideoCount})</span>
+                          </button>
+                        )
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -1036,7 +791,26 @@ export function MediaInputPanel({
                 <div className="space-y-2">
                   <p className="text-[10px] text-gray-400 leading-tight">{t.binDragHint}</p>
                   <div className="space-y-1.5">
-                    {mediaBin.map((asset, binIdx) => {
+                    {(() => {
+                      const query = binSearch.trim().toLowerCase();
+                      const filteredBin = mediaBin.filter((item) => {
+                        if (query && !item.fileName.toLowerCase().includes(query)) return false;
+                        if (binFilter === 'image' && item.kind !== 'image') return false;
+                        if (binFilter === 'video' && item.kind !== 'video') return false;
+                        if (binFilter === 'unused' && (timelineClipsByUrl.get(item.url)?.length ?? 0) > 0) {
+                          return false;
+                        }
+                        if (binFilter === 'duplicates' && !nearDuplicateMap.has(item.id)) return false;
+                        return true;
+                      });
+                      if (filteredBin.length === 0) {
+                        return (
+                          <p className="text-[10px] text-gray-500 py-2 text-center">
+                            {t.binFilterNoResults}
+                          </p>
+                        );
+                      }
+                      return filteredBin.map((asset, binIdx) => {
                       const placedClips = timelineClipsByUrl.get(asset.url) || [];
                       const isUsed = placedClips.length > 0;
                       const isSelectedAsset = Boolean(selectedClip && selectedClip.url === asset.url);
@@ -1138,14 +912,20 @@ export function MediaInputPanel({
                                 <img
                                   src={asset.url}
                                   alt={asset.fileName}
+                                  loading="lazy"
+                                  decoding="async"
                                   referrerPolicy="no-referrer"
                                   className="w-full h-full object-cover pointer-events-none"
                                 />
                               ) : (
-                                <video
-                                  src={asset.url}
-                                  muted
-                                  preload="metadata"
+                                <VideoThumb
+                                  fileName={asset.fileName}
+                                  fileSize={asset.fileSize}
+                                  width={asset.width}
+                                  height={asset.height}
+                                  videoDuration={asset.videoDuration}
+                                  url={asset.url}
+                                  seekSec={asset.defaultSourceStartSec ?? 0.2}
                                   className="w-full h-full object-cover pointer-events-none"
                                 />
                               )}
@@ -1183,6 +963,47 @@ export function MediaInputPanel({
                                     </span>
                                   );
                                 })()}
+                                {asset.roleTag && (
+                                  <span
+                                    className={`px-1 rounded text-[9px] font-sans font-semibold border ${
+                                      asset.roleTag === 'hide'
+                                        ? 'border-zinc-600 bg-zinc-700/40 text-zinc-400'
+                                        : asset.roleTag === 'hero'
+                                          ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                                          : asset.roleTag === 'drop'
+                                            ? 'border-rose-500/60 bg-rose-500/15 text-rose-300'
+                                            : 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                                    }`}
+                                  >
+                                    {asset.roleTag === 'hero'
+                                      ? t.roleTagHero
+                                      : asset.roleTag === 'intro'
+                                        ? t.roleTagIntro
+                                        : asset.roleTag === 'drop'
+                                          ? t.roleTagDrop
+                                          : asset.roleTag === 'outro'
+                                            ? t.roleTagOutro
+                                            : t.roleTagHide}
+                                  </span>
+                                )}
+                                {asset.kind === 'video' && asset.visualAnalysis && (
+                                  <span
+                                    className="text-cyan-400/90"
+                                    title={t.binMotionLabel}
+                                  >
+                                    {Math.round(asset.visualAnalysis.motionEnergy * 100)}%
+                                  </span>
+                                )}
+                                {asset.visualAnalysis?.isFlatOrBlack && (
+                                  <span className="px-1 rounded border border-amber-500/50 bg-amber-500/10 text-[9px] font-sans text-amber-300">
+                                    {t.binFlatBadge}
+                                  </span>
+                                )}
+                                {nearDuplicateMap.has(asset.id) && (
+                                  <span className="px-1 rounded border border-rose-500/50 bg-rose-500/10 text-[9px] font-sans text-rose-300">
+                                    {t.binDupBadge}
+                                  </span>
+                                )}
                                 {isUsed && (
                                   <button
                                     type="button"
@@ -1253,6 +1074,35 @@ export function MediaInputPanel({
                               className="px-2 pb-2 pt-1.5 border-t border-[#262B38]/80 bg-[#0E1016]/70 space-y-2"
                               onClick={(e) => e.stopPropagation()}
                             >
+                              {/* 1-click story role tag for smart auto-editing */}
+                              <div className="flex flex-wrap gap-1">
+                                {(
+                                  [
+                                    { id: undefined, label: t.roleTagNone },
+                                    { id: 'hero', label: t.roleTagHero },
+                                    { id: 'intro', label: t.roleTagIntro },
+                                    { id: 'drop', label: t.roleTagDrop },
+                                    { id: 'outro', label: t.roleTagOutro },
+                                    { id: 'hide', label: t.roleTagHide },
+                                  ] as Array<{ id: MediaRoleTag | undefined; label: string }>
+                                ).map((rt) => {
+                                  const active = asset.roleTag === rt.id;
+                                  return (
+                                    <button
+                                      key={rt.id ?? 'none'}
+                                      type="button"
+                                      onClick={() => onUpdateBinItem(asset.id, { roleTag: rt.id }, false)}
+                                      className={`px-1.5 py-0.5 rounded border text-[9.5px] transition-colors cursor-pointer ${
+                                        active
+                                          ? 'border-amber-500/70 bg-amber-500/20 text-amber-300 font-semibold'
+                                          : 'border-[#262B38] bg-[#141821] text-gray-400 hover:text-gray-200'
+                                      }`}
+                                    >
+                                      {rt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                               {asset.kind === 'video' ? (
                                 <>
                                   <div className="grid grid-cols-3 gap-1.5">
@@ -1530,647 +1380,32 @@ export function MediaInputPanel({
                           )}
                         </div>
                       );
-                    })}
+                    });
+                    })()}
                   </div>
 
-                  {/* Beat Auto-Clip Generator with Presets, Modes & Settings */}
-                  <div className="rounded-lg border border-amber-500/35 bg-[#151A25] p-2.5 space-y-2 mt-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <h3 className="text-[11px] font-semibold text-amber-300 flex items-center gap-1.5">
-                          <Shuffle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                          <span className="truncate">{t.binAutoClipTitle}</span>
-                          {audio && activeDisplayBpm > 0 && (
-                            <span className="px-1 py-0.2 rounded bg-[#0B0D11] border border-[#262B38] text-[9.5px] font-mono text-cyan-300 shrink-0">
-                              {activeDisplayBpm} BPM
-                            </span>
-                          )}
-                        </h3>
-                        <p className="text-[10px] text-gray-400 leading-snug mt-0.5">
-                          {autoClipCfg.mode === 'auto_rhythm'
-                            ? t.autoClipModeHintAuto
-                            : autoClipCfg.mode === 'sequential'
-                              ? t.autoClipModeHintSeq
-                              : t.autoClipModeHintRandom}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setAutoSettingsOpen((v) => !v)}
-                        title={t.autoClipSettingsToggle}
-                        aria-expanded={autoSettingsOpen}
-                        className={`p-1 rounded border text-[10px] cursor-pointer shrink-0 transition-colors ${
-                          autoSettingsOpen
-                            ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                            : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:text-gray-200 hover:border-gray-500'
-                        }`}
-                      >
-                        <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-
-                    {/* Detected Musical Composition Bar (clickable to seek) */}
-                    {songStructure && songStructure.segments.length > 0 && audio && (
-                      <div className="space-y-1 rounded border border-[#262B38] bg-[#0B0D11]/80 px-2 py-1.5">
-                        <div className="flex items-center justify-between text-[9.5px] text-gray-400">
-                          <span>{t.songStructureTitle}</span>
-                          <span className="text-[9px] text-gray-500">
-                            {t.songStructureSeekHint} ·{' '}
-                            <span className="font-mono">{songStructure.segments.length}</span>
-                          </span>
-                        </div>
-                        <div className="flex h-2.5 w-full rounded overflow-hidden bg-[#141821] gap-[1px]">
-                          {(() => {
-                            const totalSpan = Math.max(
-                              0.5,
-                              songStructure.segments[songStructure.segments.length - 1].endSec -
-                                songStructure.segments[0].startSec
-                            );
-                            const localNow = Math.max(0, currentTime - (config.trimStart || 0));
-                            return songStructure.segments.map((seg, sIdx) => {
-                              const pct = Math.max(
-                                2,
-                                ((seg.endSec - seg.startSec) / totalSpan) * 100
-                              );
-                              const isCurrentSeg =
-                                localNow >= seg.startSec && localNow < seg.endSec;
-                              return (
-                                <button
-                                  key={`${seg.type}-${sIdx}`}
-                                  type="button"
-                                  onClick={() =>
-                                    onSeekAbsolute?.(Math.max(0, (config.trimStart || 0) + seg.startSec))
-                                  }
-                                  style={{ width: `${pct}%` }}
-                                  title={`${sectionLabel(seg.type)} (${seg.startSec.toFixed(1)}s–${seg.endSec.toFixed(1)}s)`}
-                                  className={`h-full ${sectionColorClass(seg.type)} transition-opacity cursor-pointer ${
-                                    isCurrentSeg
-                                      ? 'opacity-100 ring-1 ring-inset ring-white/80'
-                                      : 'opacity-80 hover:opacity-100'
-                                  }`}
-                                />
-                              );
-                            });
-                          })()}
-                        </div>
-                        <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[9px] text-gray-400">
-                          {Array.from(new Set(songStructure.segments.map((s) => s.type))).map(
-                            (secType) => (
-                              <span key={secType} className="inline-flex items-center gap-1">
-                                <span
-                                  className={`w-2 h-2 rounded-xs ${sectionColorClass(secType)}`}
-                                />
-                                {sectionLabel(secType)}
-                              </span>
-                            )
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Quick Auto-Clip Presets */}
-                    <div className="space-y-1">
-                      <span className="text-[9.5px] uppercase tracking-wider text-gray-500 font-medium block">
-                        {t.autoClipPresetsLabel}
-                      </span>
-                      <div className="grid grid-cols-4 gap-1">
-                        {AUTO_CLIP_PRESETS.map((preset) => (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onClick={() => applyAutoClipPreset(preset.id)}
-                            className={`py-1 px-1 rounded border text-[9.5px] font-medium cursor-pointer truncate transition-colors ${
-                              autoClipCfg.presetId === preset.id
-                                ? 'border-amber-400/90 bg-amber-500/20 text-amber-200'
-                                : 'border-[#262B38] bg-[#0E1016] text-gray-300 hover:border-gray-500'
-                            }`}
-                          >
-                            {presetLabel(preset.id)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* 3 Auto-Creation Modes */}
-                    <div className="grid grid-cols-3 gap-1">
-                      {(
-                        [
-                          { id: 'auto_rhythm', label: t.autoClipModeAutoRhythm },
-                          { id: 'sequential', label: t.autoClipModeSequential },
-                          { id: 'random', label: t.autoClipModeRandom },
-                        ] as { id: AutoClipMode; label: string }[]
-                      ).map((m) => (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() =>
-                            setAutoClipCfg((prev) => ({
-                              ...prev,
-                              mode: m.id,
-                              editorialProfile: undefined,
-                              shuffleOrder: m.id !== 'sequential',
-                              presetId: undefined,
-                            }))
-                          }
-                          className={`py-1 px-1 rounded border text-[10px] font-semibold cursor-pointer truncate ${
-                            autoClipCfg.mode === m.id
-                              ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                              : 'border-[#262B38] bg-[#0E1016] text-gray-300 hover:border-gray-500'
-                          }`}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* Optional Timeline Slice Shuffle Toggle (Sequential vs Shuffled on Timeline) */}
-                    <label className="flex items-center justify-between text-[10px] text-gray-300 cursor-pointer px-0.5 pt-0.5">
-                      <span>{t.autoClipShuffleOrderLabel}</span>
-                      <input
-                        type="checkbox"
-                        checked={autoClipCfg.shuffleOrder}
-                        onChange={(e) =>
-                          setAutoClipCfg((prev) => ({
-                            ...prev,
-                            shuffleOrder: e.target.checked,
-                            presetId: undefined,
-                          }))
-                        }
-                        className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer"
-                      />
-                    </label>
-
-                    {/* Pacing Options */}
-                    <div className="grid grid-cols-5 gap-1">
-                      {(
-                        [
-                          { id: 'auto', label: t.autoClipPaceAuto },
-                          { id: 'smooth', label: t.autoClipPaceSmooth },
-                          { id: 'beats_2', label: t.autoClipPace2Beats },
-                          { id: 'beats_4', label: t.autoClipPace4Beats },
-                          { id: 'beats_1', label: t.autoClipPace1Beat },
-                        ] as { id: AutoClipRhythm; label: string }[]
-                      ).map((r) => (
-                        <button
-                          key={r.id}
-                          type="button"
-                          onClick={() => {
-                            const nextBounds = getDefaultBoundsForAutoClipRhythm(r.id);
-                            setAutoClipCfg((prev) => ({
-                              ...prev,
-                              rhythm: r.id,
-                              minClipSec: nextBounds.minClipSec,
-                              maxClipSec: nextBounds.maxClipSec,
-                              presetId: undefined,
-                            }));
-                          }}
-                          className={`py-1 px-0.5 rounded border text-[9.5px] font-medium cursor-pointer truncate ${
-                            autoClipCfg.rhythm === r.id
-                              ? 'border-cyan-500/80 bg-cyan-500/15 text-cyan-200'
-                              : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:border-gray-500'
-                          }`}
-                        >
-                          {r.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* Target Mode: Replace vs Append (prevents overwriting / squeezing existing timeline edits) */}
-                    {mediaItems.length > 0 && (
-                      <div className="grid grid-cols-2 gap-1">
-                        {(
-                          [
-                            { id: 'replace', label: t.autoClipTargetReplace },
-                            { id: 'append', label: t.autoClipTargetAppend },
-                          ] as { id: AutoClipTargetMode; label: string }[]
-                        ).map((tm) => (
-                          <button
-                            key={tm.id}
-                            type="button"
-                            onClick={() =>
-                              setAutoClipCfg((prev) => ({ ...prev, targetMode: tm.id }))
-                            }
-                            className={`py-1 px-1.5 rounded border text-[10px] font-medium cursor-pointer truncate ${
-                              autoClipCfg.targetMode === tm.id
-                                ? 'border-emerald-500/80 bg-emerald-500/15 text-emerald-200'
-                                : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:border-gray-500'
-                            }`}
-                          >
-                            {tm.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Expandable Fine Settings */}
-                    {autoSettingsOpen && (
-                      <div className="rounded-md border border-[#262B38] bg-[#0E1016] p-2 space-y-2">
-                        {/* Transition Style */}
-                        <div className="space-y-1">
-                          <span className="text-[10px] text-gray-400 block">
-                            {t.autoClipTransLabel}
-                          </span>
-                          <div className="grid grid-cols-4 gap-1">
-                            {(
-                              [
-                                { id: 'musical', label: t.autoClipTransMusical },
-                                { id: 'dissolve', label: t.autoClipTransDissolve },
-                                { id: 'cuts_only', label: t.autoClipTransCutsOnly },
-                                { id: 'punchy', label: t.autoClipTransPunchy },
-                              ] as { id: AutoClipTransitionStyle; label: string }[]
-                            ).map((tr) => (
-                              <button
-                                key={tr.id}
-                                type="button"
-                                onClick={() =>
-                                  setAutoClipCfg((prev) => ({
-                                    ...prev,
-                                    transitionStyle: tr.id,
-                                    presetId: undefined,
-                                  }))
-                                }
-                                className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
-                                  autoClipCfg.transitionStyle === tr.id
-                                    ? 'border-amber-400/80 bg-amber-500/15 text-amber-200'
-                                    : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
-                                }`}
-                              >
-                                {tr.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Motion Level */}
-                        <div className="space-y-1">
-                          <span className="text-[10px] text-gray-400 block">
-                            {t.autoClipMotionLabel}
-                          </span>
-                          <div className="grid grid-cols-3 gap-1">
-                            {(
-                              [
-                                { id: 'off', label: t.autoClipMotionOff },
-                                { id: 'gentle', label: t.autoClipMotionGentle },
-                                { id: 'dynamic', label: t.autoClipMotionDynamic },
-                              ] as { id: AutoClipMotionLevel; label: string }[]
-                            ).map((ml) => (
-                              <button
-                                key={ml.id}
-                                type="button"
-                                onClick={() =>
-                                  setAutoClipCfg((prev) => ({
-                                    ...prev,
-                                    motionLevel: ml.id,
-                                    presetId: undefined,
-                                  }))
-                                }
-                                className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
-                                  autoClipCfg.motionLevel === ml.id
-                                    ? 'border-cyan-500/80 bg-cyan-500/15 text-cyan-200'
-                                    : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
-                                }`}
-                              >
-                                {ml.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Media Mix Priority */}
-                        <div className="space-y-1">
-                          <span className="text-[10px] text-gray-400 block">
-                            {t.autoClipMediaMixLabel}
-                          </span>
-                          <div className="grid grid-cols-3 gap-1">
-                            {(
-                              [
-                                { id: 'auto', label: t.autoClipMixAuto },
-                                { id: 'video_first', label: t.autoClipMixVideoFirst },
-                                { id: 'photo_beats', label: t.autoClipMixPhotoBeats },
-                              ] as { id: AutoClipMediaPriority; label: string }[]
-                            ).map((mp) => (
-                              <button
-                                key={mp.id}
-                                type="button"
-                                onClick={() =>
-                                  setAutoClipCfg((prev) => ({
-                                    ...prev,
-                                    mediaPriority: mp.id,
-                                  }))
-                                }
-                                className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
-                                  (autoClipCfg.mediaPriority ?? 'auto') === mp.id
-                                    ? 'border-emerald-500/80 bg-emerald-500/15 text-emerald-200'
-                                    : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
-                                }`}
-                              >
-                                {mp.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Min & Max Clip Duration Sliders */}
-                        <div className="grid grid-cols-2 gap-2">
-                          <label className="block space-y-0.5">
-                            <div className="flex justify-between text-[9.5px] text-gray-400">
-                              <span>{t.autoClipMinDurLabel}</span>
-                              <span className="font-mono text-gray-200">
-                                {autoClipCfg.minClipSec.toFixed(1)}s
-                              </span>
-                            </div>
-                            <input
-                              type="range"
-                              min={0.5}
-                              max={8.0}
-                              step={0.5}
-                              value={Math.min(8.0, autoClipCfg.minClipSec)}
-                              onChange={(e) => {
-                                const val = Number(e.target.value);
-                                setAutoClipCfg((prev) => ({
-                                  ...prev,
-                                  minClipSec: val,
-                                  maxClipSec: Math.max(prev.maxClipSec, Number((val + 0.5).toFixed(1))),
-                                  presetId: undefined,
-                                }));
-                              }}
-                              className="w-full studio-slider"
-                            />
-                          </label>
-                          <label className="block space-y-0.5">
-                            <div className="flex justify-between text-[9.5px] text-gray-400">
-                              <span>{t.autoClipMaxDurLabel}</span>
-                              <span className="font-mono text-gray-200">
-                                {autoClipCfg.maxClipSec.toFixed(1)}s
-                              </span>
-                            </div>
-                            <input
-                              type="range"
-                              min={2.0}
-                              max={24.0}
-                              step={0.5}
-                              value={Math.min(24.0, autoClipCfg.maxClipSec)}
-                              onChange={(e) => {
-                                const val = Number(e.target.value);
-                                setAutoClipCfg((prev) => ({
-                                  ...prev,
-                                  maxClipSec: val,
-                                  minClipSec: Math.min(prev.minClipSec, Number((val - 0.5).toFixed(1))),
-                                  presetId: undefined,
-                                }));
-                              }}
-                              className="w-full studio-slider"
-                            />
-                          </label>
-                        </div>
-
-                        {/* Duration Span Limit */}
-                        <div className="space-y-1">
-                          <span className="text-[10px] text-gray-400 block">
-                            {t.autoClipSpanLabel}
-                          </span>
-                          <div className="grid grid-cols-4 gap-1">
-                            {(
-                              [
-                                { val: null, label: t.autoClipSpanFull },
-                                { val: 15, label: '15s' },
-                                { val: 30, label: '30s' },
-                                { val: 60, label: '60s' },
-                              ] as { val: number | null; label: string }[]
-                            ).map((sp) => (
-                              <button
-                                key={String(sp.val)}
-                                type="button"
-                                onClick={() =>
-                                  setAutoClipCfg((prev) => ({ ...prev, targetDurationSec: sp.val }))
-                                }
-                                className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
-                                  autoClipCfg.targetDurationSec === sp.val
-                                    ? 'border-amber-400/80 bg-amber-500/15 text-amber-200'
-                                    : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
-                                }`}
-                              >
-                                {sp.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Sync Analysis Mode & Arrangement Dynamics */}
-                        <div className="space-y-1.5 pt-0.5 border-t border-[#262B38]/60">
-                          <span className="text-[10px] text-gray-400 block">
-                            {t.syncAnalysisModeLabel}
-                          </span>
-                          <div className="grid grid-cols-2 gap-1">
-                            {(
-                              [
-                                {
-                                  id: 'energy_arrangement',
-                                  label: t.syncModeEnergyArrangement,
-                                },
-                                { id: 'grid_only', label: t.syncModeGridOnly },
-                              ] as { id: SyncAnalysisMode; label: string }[]
-                            ).map((sm) => {
-                              const currentMode =
-                                autoClipCfg.syncAnalysisMode ??
-                                config.syncAnalysisMode ??
-                                'energy_arrangement';
-                              return (
-                                <button
-                                  key={sm.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setAutoClipCfg((prev) => ({
-                                      ...prev,
-                                      syncAnalysisMode: sm.id,
-                                    }));
-                                    onUpdateConfig({ syncAnalysisMode: sm.id });
-                                  }}
-                                  className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
-                                    currentMode === sm.id
-                                      ? 'border-cyan-500/80 bg-cyan-500/15 text-cyan-200'
-                                      : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
-                                  }`}
-                                >
-                                  {sm.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                          {(autoClipCfg.syncAnalysisMode ??
-                            config.syncAnalysisMode ??
-                            'energy_arrangement') === 'energy_arrangement' && (
-                            <label className="block space-y-0.5">
-                              <div className="flex justify-between text-[9.5px] text-gray-400">
-                                <span>{t.arrangementDynamicsLabel}</span>
-                                <span className="font-mono text-gray-200">
-                                  {Math.round(
-                                    (autoClipCfg.arrangementDynamics ??
-                                      config.arrangementDynamics ??
-                                      0.7) * 100
-                                  )}
-                                  %
-                                </span>
-                              </div>
-                              <input
-                                type="range"
-                                min={0}
-                                max={1}
-                                step={0.05}
-                                value={
-                                  autoClipCfg.arrangementDynamics ??
-                                  config.arrangementDynamics ??
-                                  0.7
-                                }
-                                onChange={(e) => {
-                                  const val = Number(e.target.value);
-                                  setAutoClipCfg((prev) => ({
-                                    ...prev,
-                                    arrangementDynamics: val,
-                                  }));
-                                  onUpdateConfig({ arrangementDynamics: val });
-                                }}
-                                className="w-full studio-slider"
-                              />
-                            </label>
-                          )}
-                        </div>
-
-                        {/* Beat-Centered Transitions */}
-                        <label className="flex items-center justify-between text-[10px] text-gray-300 cursor-pointer pt-0.5">
-                          <span>{t.autoClipCenteredTransLabel}</span>
-                          <input
-                            type="checkbox"
-                            checked={
-                              autoClipCfg.beatCenteredTransitions ??
-                              config.beatCenteredTransitions ??
-                              true
-                            }
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setAutoClipCfg((prev) => ({
-                                ...prev,
-                                beatCenteredTransitions: checked,
-                              }));
-                              onUpdateConfig({ beatCenteredTransitions: checked });
-                            }}
-                            className="accent-cyan-400 w-3.5 h-3.5 rounded cursor-pointer"
-                          />
-                        </label>
-
-                        {/* Exclude ±5s Edges */}
-                        <label className="flex items-center justify-between text-[10px] text-gray-300 cursor-pointer pt-0.5">
-                          <span>{t.autoClipEdgeTrimLabel}</span>
-                          <input
-                            type="checkbox"
-                            checked={(autoClipCfg.excludeEdgeSec ?? 5) > 0}
-                            onChange={(e) =>
-                              setAutoClipCfg((prev) => ({
-                                ...prev,
-                                excludeEdgeSec: e.target.checked ? 5 : 0,
-                              }))
-                            }
-                            className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer"
-                          />
-                        </label>
-
-                        {/* Avoid Back-to-Back Repeat */}
-                        <label className="flex items-center justify-between text-[10px] text-gray-300 cursor-pointer pt-0.5">
-                          <span>{t.autoClipAvoidRepeatLabel}</span>
-                          <input
-                            type="checkbox"
-                            checked={autoClipCfg.avoidAdjacentRepeat}
-                            onChange={(e) =>
-                              setAutoClipCfg((prev) => ({
-                                ...prev,
-                                avoidAdjacentRepeat: e.target.checked,
-                              }))
-                            }
-                            className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer"
-                          />
-                        </label>
-
-                        {/* Opt-in non-overlapping video slicing (each slice used once only) */}
-                        <div className="pt-0.5 space-y-0.5">
-                          <label
-                            className={`flex items-center justify-between text-[10px] cursor-pointer ${
-                              autoClipCfg.allowReuseWhenExhausted ? 'text-gray-500' : 'text-gray-300'
-                            }`}
-                          >
-                            <span>{t.autoClipVideoSliceOnceLabel}</span>
-                            <input
-                              type="checkbox"
-                              disabled={Boolean(autoClipCfg.allowReuseWhenExhausted)}
-                              checked={Boolean(autoClipCfg.allowVideoSliceOnce)}
-                              onChange={(e) =>
-                                setAutoClipCfg((prev) => ({
-                                  ...prev,
-                                  allowVideoSliceOnce: e.target.checked,
-                                }))
-                              }
-                              className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer disabled:opacity-40"
-                            />
-                          </label>
-                          <p className="text-[9.5px] leading-snug text-gray-500">
-                            {t.autoClipVideoSliceOnceHint}
-                          </p>
-                        </div>
-
-                        {/* Optional Exhaustion Reuse (OFF by default: strict 1x usage per slice/photo) */}
-                        <label className="flex items-center justify-between text-[10px] text-gray-300 cursor-pointer pt-0.5">
-                          <span>{t.autoClipAllowReuseLabel}</span>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(autoClipCfg.allowReuseWhenExhausted)}
-                            onChange={(e) =>
-                              setAutoClipCfg((prev) => ({
-                                ...prev,
-                                allowReuseWhenExhausted: e.target.checked,
-                              }))
-                            }
-                            className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer"
-                          />
-                        </label>
-                      </div>
-                    )}
-
-                    {isTimelineFullMusic && autoClipCfg.targetMode === 'append' && (
-                      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 flex items-center justify-between gap-2">
-                        <span className="text-[10px] text-amber-200 leading-snug">
-                          {t.autoClipFullSwitchHint}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setAutoClipCfg((prev) => ({ ...prev, targetMode: 'replace' }))
-                          }
-                          className="px-2 py-0.5 rounded border border-emerald-500/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-[9.5px] font-semibold text-emerald-200 whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          {t.autoClipSwitchReplaceBtn}
-                        </button>
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={handleTriggerAutoClipGenerate}
-                      className="w-full py-1.5 px-3 rounded-md border border-amber-500/70 bg-amber-500/18 hover:bg-amber-500/28 text-xs font-semibold text-amber-200 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                      <span>
-                        {mediaItems.length > 0 && autoClipCfg.targetMode === 'append'
-                          ? t.autoClipAppendBtn
-                          : variationTake > 1
-                            ? t.autoClipVariantBtn
-                            : t.binAutoClipBtn}
-                      </span>
-                      {variationTake > 1 && (
-                        <span className="px-1.5 py-0.2 rounded bg-[#0B0D11]/80 border border-amber-400/45 text-[9.5px] font-mono text-amber-300">
-                          {t.autoClipVariantBadge} #{variationTake}
-                        </span>
-                      )}
-                    </button>
-                  </div>
+                  <AutoClipGeneratorBox
+                    t={t}
+                    audio={audio}
+                    mediaItems={mediaItems}
+                    config={config}
+                    songStructure={songStructure}
+                    currentTime={currentTime}
+                    activeDisplayBpm={activeDisplayBpm}
+                    autoClipCfg={autoClipCfg}
+                    setAutoClipCfg={setAutoClipCfg}
+                    autoSettingsOpen={autoSettingsOpen}
+                    setAutoSettingsOpen={setAutoSettingsOpen}
+                    variationTake={variationTake}
+                    isTimelineFullMusic={isTimelineFullMusic}
+                    applyAutoClipPreset={applyAutoClipPreset}
+                    handleTriggerAutoClipGenerate={handleTriggerAutoClipGenerate}
+                    presetLabel={presetLabel}
+                    sectionLabel={sectionLabel}
+                    sectionColorClass={sectionColorClass}
+                    onUpdateConfig={onUpdateConfig}
+                    onSeekAbsolute={onSeekAbsolute}
+                  />
                 </div>
               )}
             </section>
@@ -2239,811 +1474,48 @@ export function MediaInputPanel({
         )}
 
         {panelTab === 'layers' && (
-          <>
-            {/* Subtitles (SRT / VTT) */}
-            <section className="p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-gray-100 flex items-center gap-1.5">
-                  <Subtitles className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                  <span>
-                    {t.subtitlesTitle}
-                    {config.subtitles.length > 0 ? ` (${config.subtitles.length})` : ''}
-                  </span>
-                </h2>
-              </div>
-
-              <input
-                ref={srtInputRef}
-                type="file"
-                accept=".srt,.vtt,.txt"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    file.text().then((txt) => {
-                      onImportSubtitlesText(txt);
-                    });
-                  }
-                  e.target.value = '';
-                }}
-              />
-
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => srtInputRef.current?.click()}
-                  className="py-1.5 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-gray-500 text-[11px] font-medium text-gray-200 cursor-pointer truncate"
-                >
-                  {t.importSrtBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={onAddCueAtPlayhead}
-                  className="py-1.5 px-2 rounded border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-[11px] font-medium text-amber-300 cursor-pointer truncate"
-                >
-                  {t.addCueAtPlayheadBtn}
-                </button>
-              </div>
-
-              <textarea
-                rows={2}
-                value={srtDraft}
-                onChange={(e) => setSrtDraft(e.target.value)}
-                onBlur={() => {
-                  if (srtDraft.trim()) {
-                    onImportSubtitlesText(srtDraft);
-                    setSrtDraft('');
-                  }
-                }}
-                placeholder={t.pasteSrtPlaceholder}
-                className="w-full rounded bg-[#141821] border border-[#262B38] px-2.5 py-1.5 text-[11px] font-mono text-gray-200 focus:border-amber-500 focus:outline-none"
-              />
-
-              <label className="flex items-center justify-between text-xs text-gray-300 cursor-pointer">
-                <span>{t.showSubtitlesLabel}</span>
-                <input
-                  type="checkbox"
-                  checked={config.showSubtitles}
-                  onChange={(e) => onUpdateConfig({ showSubtitles: e.target.checked })}
-                  className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
-                />
-              </label>
-
-              <div className="space-y-1">
-                <div className="flex justify-between text-[11px]">
-                  <span className="text-gray-400">{t.subtitleSizeLabel}</span>
-                  <span className="font-mono tabular-nums text-gray-200">
-                    {Math.round(config.subtitleSizeScale * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.6}
-                  max={1.6}
-                  step={0.05}
-                  value={config.subtitleSizeScale}
-                  onChange={(e) => onUpdateConfig({ subtitleSizeScale: Number(e.target.value) })}
-                  className="w-full studio-slider"
-                />
-              </div>
-
-              {config.subtitles.length > 0 && (
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
-                  {config.subtitles.map((cue) => (
-                    <div
-                      key={cue.id}
-                      className="rounded border border-[#262B38] bg-[#141821] p-1.5 space-y-1"
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="text"
-                          value={cue.text}
-                          onChange={(e) => onUpdateSubtitleCue(cue.id, { text: e.target.value })}
-                          className="flex-1 min-w-0 bg-transparent text-[11px] text-gray-100 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => onRemoveSubtitleCue(cue.id)}
-                          aria-label="Remove subtitle"
-                          className="p-0.5 text-gray-500 hover:text-rose-400 cursor-pointer shrink-0"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                      <div className="flex items-center gap-1.5 text-[10px] font-mono tabular-nums text-amber-400/90">
-                        <NumericDraftInput
-                          value={cue.startSec}
-                          min={0}
-                          max={3600}
-                          step={0.1}
-                          decimals={2}
-                          onCommit={(nextStart) => {
-                            const nextEnd = Math.max(nextStart + 0.2, cue.endSec);
-                            onUpdateSubtitleCue(cue.id, {
-                              startSec: Number(nextStart.toFixed(2)),
-                              endSec: Number(nextEnd.toFixed(2)),
-                            });
-                          }}
-                          className="w-14 rounded bg-[#0E1016] border border-[#262B38] px-1 py-0.5 text-amber-300"
-                        />
-                        <span className="text-gray-500">→</span>
-                        <NumericDraftInput
-                          value={cue.endSec}
-                          min={Number((cue.startSec + 0.2).toFixed(2))}
-                          max={3600}
-                          step={0.1}
-                          decimals={2}
-                          onCommit={(nextEnd) => {
-                            const clampedEnd = Math.max(cue.startSec + 0.2, nextEnd);
-                            onUpdateSubtitleCue(cue.id, {
-                              endSec: Number(clampedEnd.toFixed(2)),
-                            });
-                          }}
-                          className="w-14 rounded bg-[#0E1016] border border-[#262B38] px-1 py-0.5 text-amber-300"
-                        />
-                        <span className="text-gray-500">s</span>
-                      </div>
-                    </div>
-                  ))}
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={onExportSrt}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-400 hover:text-amber-300 cursor-pointer"
-                    >
-                      <Download className="w-3 h-3" aria-hidden="true" />
-                      <span>{t.exportSrtBtn}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateConfig({ subtitles: [] })}
-                      className="text-[11px] text-rose-400 hover:text-rose-300 cursor-pointer"
-                    >
-                      {t.clearSubsBtn}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </section>
-
-            {/* Overlay Layers */}
-            <section className="p-3.5 space-y-2.5">
-              <h2 className="text-xs font-semibold text-gray-100 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                <span>
-                  {t.overlaysTitle}
-                  {config.overlays.length > 0 ? ` (${config.overlays.length})` : ''}
-                </span>
-              </h2>
-
-              <input
-                ref={overlayImgInputRef}
-                type="file"
-                accept="image/png,image/webp,image/svg+xml,image/*"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) onAddImageOverlay(file);
-                  e.target.value = '';
-                }}
-              />
-
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={onAddTextOverlay}
-                  className="py-1.5 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 text-[11px] font-medium text-gray-200 cursor-pointer truncate"
-                >
-                  {t.addTextOverlayBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => overlayImgInputRef.current?.click()}
-                  className="py-1.5 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 text-[11px] font-medium text-gray-200 cursor-pointer truncate"
-                >
-                  {t.addImageOverlayBtn}
-                </button>
-              </div>
-
-              {config.overlays.map((ov) => (
-                <div
-                  key={ov.id}
-                  className="rounded border border-[#262B38] bg-[#141821] p-2 space-y-2"
-                >
-                  <div className="flex items-center justify-between gap-1.5">
-                    {ov.kind === 'text' ? (
-                      <input
-                        type="text"
-                        value={ov.text || ''}
-                        onChange={(e) => onUpdateOverlay(ov.id, { text: e.target.value })}
-                        className="flex-1 min-w-0 rounded bg-[#0E1016] border border-[#262B38] px-2 py-1 text-xs text-gray-100"
-                      />
-                    ) : (
-                      <span className="text-xs text-gray-200 truncate flex-1">{ov.label}</span>
-                    )}
-                    <button
-                      type="button"
-                      title={t.overlayDuplicateBtn}
-                      aria-label={t.overlayDuplicateBtn}
-                      onClick={() => {
-                        const copy: OverlayLayer = {
-                          ...ov,
-                          id: `ov-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-                          imageBlobKey:
-                            ov.kind === 'image'
-                              ? ov.imageBlobKey || `overlay-${ov.id}`
-                              : ov.imageBlobKey,
-                          xPct: Math.min(0.92, ov.xPct + 0.04),
-                          yPct: Math.min(0.92, ov.yPct + 0.04),
-                        };
-                        onUpdateConfig({ overlays: [...config.overlays, copy] });
-                      }}
-                      className="p-1 text-gray-400 hover:text-amber-300 cursor-pointer shrink-0"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRemoveOverlay(ov.id)}
-                      aria-label="Remove layer"
-                      className="p-1 text-gray-400 hover:text-rose-400 cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2">
-                    <label className="space-y-0.5 block">
-                      <span className="text-[10px] text-gray-400">X {Math.round(ov.xPct * 100)}%</span>
-                      <input
-                        type="range"
-                        min={0.05}
-                        max={0.95}
-                        step={0.02}
-                        value={ov.xPct}
-                        onChange={(e) => onUpdateOverlay(ov.id, { xPct: Number(e.target.value) })}
-                        className="w-full studio-slider"
-                      />
-                    </label>
-                    <label className="space-y-0.5 block">
-                      <span className="text-[10px] text-gray-400">Y {Math.round(ov.yPct * 100)}%</span>
-                      <input
-                        type="range"
-                        min={0.05}
-                        max={0.95}
-                        step={0.02}
-                        value={ov.yPct}
-                        onChange={(e) => onUpdateOverlay(ov.id, { yPct: Number(e.target.value) })}
-                        className="w-full studio-slider"
-                      />
-                    </label>
-                    <label className="space-y-0.5 block">
-                      <span className="text-[10px] text-gray-400">{ov.scale.toFixed(1)}×</span>
-                      <input
-                        type="range"
-                        min={0.4}
-                        max={2.4}
-                        step={0.1}
-                        value={ov.scale}
-                        onChange={(e) => onUpdateOverlay(ov.id, { scale: Number(e.target.value) })}
-                        className="w-full studio-slider"
-                      />
-                    </label>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="space-y-0.5 block">
-                      <span className="text-[10px] text-gray-400">
-                        α {Math.round(ov.opacity * 100)}%
-                      </span>
-                      <input
-                        type="range"
-                        min={0.1}
-                        max={1}
-                        step={0.05}
-                        value={ov.opacity}
-                        onChange={(e) => onUpdateOverlay(ov.id, { opacity: Number(e.target.value) })}
-                        className="w-full studio-slider"
-                      />
-                    </label>
-                    <label className="space-y-0.5 block">
-                      <span className="text-[10px] text-gray-400">
-                        {t.overlayFadeSecLabel} {(ov.fadeSec ?? 0).toFixed(2)}s
-                      </span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1.5}
-                        step={0.05}
-                        value={ov.fadeSec ?? 0}
-                        onChange={(e) => onUpdateOverlay(ov.id, { fadeSec: Number(e.target.value) })}
-                        className="w-full studio-slider"
-                      />
-                    </label>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#262B38]/60">
-                    <label className="space-y-0.5 block">
-                      <span className="text-[10px] text-gray-400">{t.overlayStartSecLabel}</span>
-                      <NumericDraftInput
-                        value={ov.startSec}
-                        min={0}
-                        max={600}
-                        step={0.2}
-                        decimals={1}
-                        allowEmpty
-                        placeholder="0"
-                        onCommitEmpty={() => onUpdateOverlay(ov.id, { startSec: undefined })}
-                        onCommit={(val) => onUpdateOverlay(ov.id, { startSec: Math.max(0, val) })}
-                        className="w-full rounded bg-[#0E1016] border border-[#262B38] px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-gray-200"
-                      />
-                    </label>
-                    <label className="space-y-0.5 block">
-                      <span className="text-[10px] text-gray-400">
-                        {t.overlayDurSecLabel}
-                      </span>
-                      <NumericDraftInput
-                        value={ov.durationSec}
-                        min={0}
-                        max={600}
-                        step={0.2}
-                        decimals={1}
-                        allowEmpty
-                        placeholder={t.overlayWholeVideoHint}
-                        onCommitEmpty={() => onUpdateOverlay(ov.id, { durationSec: undefined })}
-                        onCommit={(val) => {
-                          if (val <= 0) {
-                            onUpdateOverlay(ov.id, { durationSec: undefined });
-                          } else {
-                            onUpdateOverlay(ov.id, {
-                              startSec: ov.startSec ?? 0,
-                              durationSec: Math.max(0.4, val),
-                            });
-                          }
-                        }}
-                        className="w-full rounded bg-[#0E1016] border border-[#262B38] px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-gray-200"
-                      />
-                    </label>
-                  </div>
-                </div>
-              ))}
-            </section>
-          </>
+          <MediaLayersTab
+            t={t}
+            config={config}
+            srtDraft={srtDraft}
+            setSrtDraft={setSrtDraft}
+            srtInputRef={srtInputRef}
+            overlayImgInputRef={overlayImgInputRef}
+            onUpdateConfig={onUpdateConfig}
+            onImportSubtitlesText={onImportSubtitlesText}
+            onExportSrt={onExportSrt}
+            onAddCueAtPlayhead={onAddCueAtPlayhead}
+            onUpdateSubtitleCue={onUpdateSubtitleCue}
+            onRemoveSubtitleCue={onRemoveSubtitleCue}
+            onAddTextOverlay={onAddTextOverlay}
+            onAddImageOverlay={onAddImageOverlay}
+            onUpdateOverlay={onUpdateOverlay}
+            onRemoveOverlay={onRemoveOverlay}
+          />
         )}
 
         {panelTab === 'timing' && (
-          <>
-            {/* Framing & Motion */}
-            <section className="p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-gray-300 font-medium">{t.framingLabel}</span>
-                <div className="inline-flex rounded-md bg-[#141821] p-0.5 border border-[#262B38]">
-                  {(['cover', 'fit_blur'] as MediaFramingMode[]).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => onUpdateConfig({ framingMode: mode })}
-                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                        config.framingMode === mode
-                          ? 'bg-[#262B38] text-gray-100'
-                          : 'text-gray-400 hover:text-gray-200'
-                      }`}
-                    >
-                      {mode === 'cover' ? t.framingCover : t.framingFitBlur}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <label className="flex items-center justify-between text-xs text-gray-300 cursor-pointer py-0.5">
-                <span>{t.kenBurnsLabel}</span>
-                <input
-                  type="checkbox"
-                  checked={config.kenBurnsMotion}
-                  onChange={(e) => onUpdateConfig({ kenBurnsMotion: e.target.checked })}
-                  className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
-                />
-              </label>
-
-              <label className="flex items-center justify-between text-xs text-gray-300 cursor-pointer py-0.5">
-                <span>{t.stabilizeMotionLabel}</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(config.stabilizeMotion)}
-                  onChange={(e) => onUpdateConfig({ stabilizeMotion: e.target.checked })}
-                  className="accent-cyan-500 w-4 h-4 rounded cursor-pointer"
-                />
-              </label>
-            </section>
-
-            {/* Timeline Sequencing */}
-            <section className="p-3.5 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-gray-200 flex items-center gap-1.5">
-                  <Layers className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                  <span>{t.sequenceSectionTitle}</span>
-                </h3>
-                {mediaItems.length > 0 && (
-                  <span className="text-[11px] font-mono tabular-nums text-gray-400">
-                    {t.seqDurationBadge}:{' '}
-                    {(audio
-                      ? Math.min(
-                          Math.max(0.5, config.trimEnd - config.trimStart),
-                          getTimelineSpanSec(mediaItems, config)
-                        )
-                      : getTimelineSpanSec(mediaItems, config)
-                    ).toFixed(1)}
-                    s
-                  </span>
-                )}
-              </div>
-
-              {mediaItems.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {audio && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onAutoBeatSyncClips('fit_track', syncWithMotion)}
-                        title={t.autoBeatSyncHint}
-                        className="w-full py-1.5 px-2.5 rounded border border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-[11px] font-semibold text-amber-300 cursor-pointer flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>{t.autoBeatSyncBtn}</span>
-                        {trackBpm > 0 && (
-                          <span className="font-mono text-[10px] px-1 py-0.2 rounded bg-[#0B0D11]/80 text-amber-200">
-                            {trackBpm} {t.detectedBpmLabel}
-                          </span>
-                        )}
-                      </button>
-                      <div className="w-full grid grid-cols-3 gap-1">
-                        {(
-                          [
-                            { id: 'beats_2', label: t.beatSync2Beats },
-                            { id: 'beats_4', label: t.beatSync4Beats },
-                            { id: 'beats_8', label: t.beatSync8Beats },
-                          ] as { id: BeatSyncMode; label: string }[]
-                        ).map((bm) => (
-                          <button
-                            key={bm.id}
-                            type="button"
-                            onClick={() => onAutoBeatSyncClips(bm.id, syncWithMotion)}
-                            className="py-1 px-1.5 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 text-[10px] font-medium text-gray-300 hover:text-amber-300 cursor-pointer truncate"
-                          >
-                            {bm.label}
-                          </button>
-                        ))}
-                      </div>
-                      <label className="w-full flex items-center justify-between text-[11px] text-gray-300 cursor-pointer py-0.5">
-                        <span>{t.beatSyncAutoMotion}</span>
-                        <input
-                          type="checkbox"
-                          checked={syncWithMotion}
-                          onChange={(e) => setSyncWithMotion(e.target.checked)}
-                          className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer"
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={onFitClipsToAudio}
-                        className="flex-1 py-1 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 text-[11px] font-medium text-amber-400 cursor-pointer whitespace-nowrap"
-                      >
-                        {t.fitClipsToAudioBtn}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={onFitTrimToClips}
-                        className="flex-1 py-1 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 text-[11px] font-medium text-gray-300 hover:text-amber-300 cursor-pointer whitespace-nowrap"
-                      >
-                        {t.fitTrimToClipsBtn}
-                      </button>
-                    </>
-                  )}
-                  {mediaItems.length > 1 && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={onReverseClips}
-                        className="inline-flex items-center gap-1 py-1 px-2.5 rounded border border-[#262B38] bg-[#141821] hover:border-gray-500 text-[11px] font-medium text-gray-300 cursor-pointer whitespace-nowrap"
-                      >
-                        <ArrowLeftRight className="w-3 h-3" aria-hidden="true" />
-                        <span>{t.reverseClipsBtn}</span>
-                      </button>
-                      {onSortClipsByDate && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => onSortClipsByDate('asc')}
-                            className="inline-flex items-center gap-1 py-1 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 hover:text-amber-300 text-[11px] font-medium text-gray-300 cursor-pointer whitespace-nowrap"
-                          >
-                            <Calendar className="w-3 h-3" aria-hidden="true" />
-                            <span>{t.timelineSortDateAsc}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onSortClipsByDate('desc')}
-                            className="inline-flex items-center gap-1 py-1 px-2 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 hover:text-amber-300 text-[11px] font-medium text-gray-300 cursor-pointer whitespace-nowrap"
-                          >
-                            <Calendar className="w-3 h-3" aria-hidden="true" />
-                            <span>{t.timelineSortDateDesc}</span>
-                          </button>
-                        </>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-
-              <div className="grid grid-cols-2 gap-1">
-                <button
-                  type="button"
-                  onClick={() => onUpdateConfig({ slideshowMode: 'manual' })}
-                  className={`col-span-2 py-1.5 px-2 rounded border text-[11px] font-semibold cursor-pointer truncate ${
-                    config.slideshowMode === 'manual'
-                      ? 'border-amber-500/80 bg-amber-500/15 text-amber-300'
-                      : 'border-[#262B38] bg-[#141821] text-gray-300 hover:border-gray-500'
-                  }`}
-                >
-                  {t.slideshowManual}
-                </button>
-                {(
-                  [
-                    { id: 'custom_durations', label: t.slideshowCustom },
-                    { id: 'even', label: t.slideshowEven },
-                    { id: 'fixed', label: t.slideshowFixed },
-                    { id: 'beat_cut', label: t.slideshowBeatCut },
-                  ] as { id: SlideshowMode; label: string }[]
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => onUpdateConfig({ slideshowMode: m.id })}
-                    className={`py-1.5 px-2 rounded border text-[11px] font-medium cursor-pointer truncate ${
-                      config.slideshowMode === m.id
-                        ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
-                        : 'border-[#262B38] bg-[#141821] text-gray-300 hover:border-gray-500'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
-              {config.slideshowMode === 'manual' && (
-                <p className="text-[10.5px] text-amber-200/80 leading-snug bg-amber-500/5 border border-amber-500/20 rounded px-2 py-1.5">
-                  {t.manualModeHint}
-                </p>
-              )}
-
-              {config.slideshowMode === 'fixed' && (
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="text-gray-400">{t.slideIntervalLabel}</span>
-                    <span className="font-mono tabular-nums text-gray-200">
-                      {config.slideDurationSec.toFixed(1)}s
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1.5}
-                    max={15}
-                    step={0.5}
-                    value={config.slideDurationSec}
-                    onChange={(e) => onUpdateConfig({ slideDurationSec: Number(e.target.value) })}
-                    className="w-full studio-slider"
-                  />
-                </div>
-              )}
-
-              {config.slideshowMode === 'beat_cut' && (
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="text-gray-400">{t.minBeatHoldLabel}</span>
-                    <span className="font-mono tabular-nums text-gray-200">
-                      {config.minBeatCutSec.toFixed(1)}s
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.8}
-                    max={6}
-                    step={0.2}
-                    value={config.minBeatCutSec}
-                    onChange={(e) => onUpdateConfig({ minBeatCutSec: Number(e.target.value) })}
-                    className="w-full studio-slider"
-                  />
-                </div>
-              )}
-
-              {config.slideshowMode !== 'custom_durations' && config.slideshowMode !== 'manual' && (
-                <>
-                  <div className="space-y-1.5">
-                    <span className="text-[11px] text-gray-400 block">{t.transitionTypeLabel}</span>
-                    <div className="grid grid-cols-2 gap-1">
-                      {(
-                        [
-                          { id: 'crossfade', label: t.transitionCrossfade },
-                          { id: 'zoom_cross', label: t.transitionZoomCross },
-                          { id: 'wipe_right', label: t.transitionWipeRight },
-                          { id: 'dip_black', label: t.transitionDipBlack },
-                          { id: 'slide', label: t.transitionSlide },
-                          { id: 'cut', label: t.transitionCut },
-                        ] as { id: SlideTransitionType; label: string }[]
-                      ).map((tr) => (
-                        <button
-                          key={tr.id}
-                          type="button"
-                          onClick={() => onUpdateConfig({ transitionType: tr.id })}
-                          className={`py-1.5 px-2 rounded border text-[11px] font-medium cursor-pointer truncate ${
-                            config.transitionType === tr.id
-                              ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
-                              : 'border-[#262B38] bg-[#141821] text-gray-300 hover:border-gray-500'
-                          }`}
-                        >
-                          {tr.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {config.transitionType !== 'cut' && (
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="text-gray-400">{t.transitionDurationLabel}</span>
-                        <span className="font-mono tabular-nums text-gray-200">
-                          {config.transitionDurationSec.toFixed(2)}s
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.15}
-                        max={2.0}
-                        step={0.05}
-                        value={config.transitionDurationSec}
-                        onChange={(e) =>
-                          onUpdateConfig({ transitionDurationSec: Number(e.target.value) })
-                        }
-                        className="w-full studio-slider"
-                      />
-                    </div>
-                  )}
-                </>
-              )}
-            </section>
-
-            {/* Auto-Trim & Fade Out */}
-            <section className="p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-gray-100 flex items-center gap-1.5">
-                  <Scissors className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                  <span>{t.trimSectionTitle}</span>
-                </h2>
-                {audio && (
-                  <span className="text-[11px] font-mono tabular-nums text-gray-400">
-                    {formatSec(Math.max(0, config.trimEnd - config.trimStart))}
-                  </span>
-                )}
-              </div>
-
-              {audio && (
-                <>
-                  <div className="grid grid-cols-3 gap-1">
-                    {trimPresets.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => onSelectTrimPreset(p.id)}
-                        className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap truncate ${
-                          config.trimPreset === p.id
-                            ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
-                            : 'border-[#262B38] bg-[#141821] text-gray-300 hover:border-gray-500'
-                        }`}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2.5 pt-1">
-                    <label className="block space-y-1">
-                      <span className="text-[11px] text-gray-400 block">{t.trimStartLabel}</span>
-                      <NumericDraftInput
-                        value={config.trimStart}
-                        min={0}
-                        max={Math.max(0, config.trimEnd - 1)}
-                        step={0.5}
-                        decimals={1}
-                        onCommit={(val) =>
-                          onUpdateConfig({
-                            trimStart: Math.max(0, Math.min(config.trimEnd - 1, val)),
-                            trimPreset: 'custom',
-                          })
-                        }
-                        className="w-full rounded-md bg-[#141821] border border-[#262B38] px-2 py-1 text-xs font-mono tabular-nums text-gray-100 focus:border-amber-500 focus:outline-none"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <span className="text-[11px] text-gray-400 block">{t.trimEndLabel}</span>
-                      <NumericDraftInput
-                        value={config.trimEnd}
-                        min={Math.min(maxDur, config.trimStart + 1)}
-                        max={maxDur}
-                        step={0.5}
-                        decimals={1}
-                        onCommit={(val) =>
-                          onUpdateConfig({
-                            trimEnd: Math.max(config.trimStart + 1, Math.min(maxDur, val)),
-                            trimPreset: 'custom',
-                          })
-                        }
-                        className="w-full rounded-md bg-[#141821] border border-[#262B38] px-2 py-1 text-xs font-mono tabular-nums text-gray-100 focus:border-amber-500 focus:outline-none"
-                      />
-                    </label>
-                  </div>
-                </>
-              )}
-
-              <div className="space-y-2">
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="text-gray-400">{t.fadeInLabel}</span>
-                    <span className="font-mono tabular-nums text-gray-200">
-                      {config.fadeInSec.toFixed(1)}s
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={4}
-                    step={0.1}
-                    value={config.fadeInSec}
-                    onChange={(e) => onUpdateConfig({ fadeInSec: Number(e.target.value) })}
-                    className="w-full studio-slider"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="text-gray-400">{t.fadeOutLabel}</span>
-                    <span className="font-mono tabular-nums text-gray-200">
-                      {config.fadeOutSec.toFixed(1)}s
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={6}
-                    step={0.1}
-                    value={config.fadeOutSec}
-                    onChange={(e) => onUpdateConfig({ fadeOutSec: Number(e.target.value) })}
-                    className="w-full studio-slider"
-                  />
-                </div>
-              </div>
-
-              {audio && (
-                <button
-                  type="button"
-                  onClick={onPreviewFadeOut}
-                  className="w-full py-1.5 px-3 rounded-md border border-[#262B38] bg-[#161A24] hover:bg-[#1D2230] text-xs font-medium text-gray-200 transition-colors cursor-pointer"
-                >
-                  {t.testFadeOutBtn}
-                </button>
-              )}
-            </section>
-
-            {/* Autosave Maintenance */}
-            <section className="p-3.5">
-              <button
-                type="button"
-                onClick={onResetAutosave}
-                className="w-full py-1.5 px-3 rounded-md border border-[#262B38] bg-[#141821] hover:border-rose-500/50 text-[11px] font-medium text-gray-400 hover:text-rose-300 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                <span>{t.resetProjectBtn}</span>
-              </button>
-            </section>
-          </>
+          <MediaTimingTab
+            t={t}
+            audio={audio}
+            mediaItems={mediaItems}
+            config={config}
+            trackBpm={trackBpm}
+            maxDur={maxDur}
+            trimPresets={trimPresets}
+            syncWithMotion={syncWithMotion}
+            setSyncWithMotion={setSyncWithMotion}
+            formatSec={formatSec}
+            onUpdateConfig={onUpdateConfig}
+            onReverseClips={onReverseClips}
+            onSortClipsByDate={onSortClipsByDate}
+            onFitClipsToAudio={onFitClipsToAudio}
+            onFitTrimToClips={onFitTrimToClips}
+            onAutoBeatSyncClips={onAutoBeatSyncClips}
+            onSelectTrimPreset={onSelectTrimPreset}
+            onPreviewFadeOut={onPreviewFadeOut}
+            onResetAutosave={onResetAutosave}
+          />
         )}
       </div>
 

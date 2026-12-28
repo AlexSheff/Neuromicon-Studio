@@ -1,38 +1,26 @@
 import {
-  ArrowLeftRight,
-  Calendar,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  Copy,
-  Crosshair,
-  Flag,
   GripHorizontal,
-  Layers,
-  Lock,
-  Magnet,
-  Maximize2,
-  Minus,
-  MoreHorizontal,
-  Orbit,
   Plus,
-  RefreshCw,
-  Scissors,
-  SlidersHorizontal,
-  Sparkles,
-  Trash2,
-  Unlock,
   Volume2,
   VolumeX,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { tFor } from '../i18n';
-import { NumericDraftInput } from './common/NumericDraftInput';
+import { TimelinePortals } from './timeline/TimelinePortals';
+import { TimelineSecondaryTracks } from './timeline/TimelineSecondaryTracks';
+import { TimelineClipsTrack } from './timeline/TimelineClipsTrack';
+import { TimelineToolbar } from './timeline/TimelineToolbar';
+import {
+  DOCK_COLLAPSED_STORAGE,
+  DOCK_HEIGHT_STORAGE,
+  drawWaveformCanvas,
+  formatRulerTick,
+  readStoredBool,
+  readStoredHeight,
+  safeReleasePointerCapture,
+  safeSetPointerCapture,
+} from './timeline/timelineUtils';
 import {
   AudioTrackState,
   BeatSyncMode,
@@ -50,12 +38,10 @@ import {
 import {
   computeClipTimelineSegments,
   getTimelineSpanSec,
-  MusicalSectionType,
   packTimelineLanes,
   snapTimeToBeat,
   TrackStructureAnalysis,
 } from '../utils/audioAnalyzer';
-import { GENERATOR_EFFECTS } from '../utils/presets';
 
 interface TimelineDockProps {
   lang: Language;
@@ -138,6 +124,7 @@ interface TimelineDockProps {
   beatMetronomeEnabled?: boolean;
   onToggleMetronome?: () => void;
   songStructure?: TrackStructureAnalysis | null;
+  onRegenerateSection?: (startSec: number, endSec: number) => void;
   onUpdateConfig?: (patch: Partial<StudioConfig>) => void;
   onSetTrimStart: (sec: number) => void;
   onSetTrimEnd: (sec: number) => void;
@@ -157,139 +144,6 @@ interface TimelineTrackDesc {
 interface PopoverCoords {
   left: number;
   bottom: number;
-}
-
-const DOCK_COLLAPSED_STORAGE = 'neuromicon_timeline_collapsed_v1';
-const DOCK_HEIGHT_STORAGE = 'neuromicon_timeline_height_v1';
-
-function readStoredBool(key: string, fallback: boolean): boolean {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (raw === '1') return true;
-    if (raw === '0') return false;
-  } catch {
-    // ignore storage errors
-  }
-  return fallback;
-}
-
-function readStoredHeight(key: string, fallback: number): number {
-  try {
-    const raw = window.localStorage.getItem(key);
-    const num = raw ? Number(raw) : NaN;
-    if (Number.isFinite(num) && num >= 140 && num <= 360) return num;
-  } catch {
-    // ignore
-  }
-  return fallback;
-}
-
-function formatRulerTick(sec: number): string {
-  const safe = Math.max(0, sec);
-  const mins = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
-  const tenths = Math.round((safe % 1) * 10);
-  if (mins > 0) {
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
-  }
-  return tenths > 0 && tenths < 10 ? `${secs}.${tenths}s` : `${secs}s`;
-}
-
-function transitionShortTag(tr: SlideTransitionType): string {
-  switch (tr) {
-    case 'crossfade':
-      return 'CF';
-    case 'zoom_cross':
-      return 'ZM';
-    case 'wipe_right':
-      return 'WP';
-    case 'dip_black':
-      return 'DIP';
-    case 'slide':
-      return 'SLD';
-    case 'cut':
-      return 'CUT';
-  }
-}
-
-function drawWaveformCanvas(
-  canvas: HTMLCanvasElement | null,
-  peaks: number[],
-  options: {
-    duration: number;
-    playedSec: number;
-    trimStartSec?: number;
-    trimEndSec?: number;
-    showTrimHighlight: boolean;
-  }
-) {
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(10, Math.floor(rect.width));
-  const h = Math.max(8, Math.floor(rect.height));
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  // Cap backing-store width to stay safely under GPU/Canvas2D 16384px limits at 16x zoom
-  const maxBufW = 4096;
-  const scaleX = w * dpr > maxBufW ? maxBufW / w : dpr;
-  const targetW = Math.max(1, Math.floor(w * scaleX));
-  const targetH = Math.max(1, Math.floor(h * dpr));
-
-  if (canvas.width !== targetW || canvas.height !== targetH) {
-    canvas.width = targetW;
-    canvas.height = targetH;
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  ctx.save();
-  ctx.scale(scaleX, dpr);
-  ctx.clearRect(0, 0, w, h);
-
-  if (peaks.length === 0 || options.duration <= 0) {
-    // Clean unbroken center baseline when no audio is loaded
-    ctx.fillStyle = '#1E2432';
-    ctx.fillRect(0, Math.floor(h / 2), w, 1);
-    ctx.restore();
-    return;
-  }
-
-  // Subtle continuous center line behind waveform bars
-  ctx.fillStyle = '#181D29';
-  ctx.fillRect(0, Math.floor(h / 2), w, 1);
-
-  const maxBars = Math.min(peaks.length, Math.max(24, Math.floor(w / 2.5)));
-  const stride = peaks.length / maxBars;
-  const slotW = w / maxBars;
-  const barW = Math.max(1.2, slotW - 0.8);
-
-  for (let i = 0; i < maxBars; i++) {
-    const startSample = Math.floor(i * stride);
-    const endSample = Math.min(peaks.length, Math.max(startSample + 1, Math.floor((i + 1) * stride)));
-    let maxPeak = 0;
-    for (let j = startSample; j < endSample; j++) {
-      if (peaks[j] > maxPeak) maxPeak = peaks[j];
-    }
-
-    const barSec = ((i + 0.5) / maxBars) * options.duration;
-    const isPlayed = barSec <= options.playedSec;
-    const insideTrim = options.showTrimHighlight
-      ? barSec >= (options.trimStartSec ?? 0) && barSec <= (options.trimEndSec ?? options.duration)
-      : true;
-
-    ctx.fillStyle = isPlayed
-      ? '#F59E0B'
-      : insideTrim
-        ? options.showTrimHighlight
-          ? '#6B7280'
-          : '#525B70'
-        : '#262B38';
-
-    const barH = Math.max(2, maxPeak * (h * 0.84));
-    const x = i * slotW;
-    const y = (h - barH) * 0.5;
-    ctx.fillRect(x, y, barW, barH);
-  }
-  ctx.restore();
 }
 
 export function TimelineDock({
@@ -347,6 +201,7 @@ export function TimelineDock({
   beatMetronomeEnabled = false,
   onToggleMetronome,
   songStructure = null,
+  onRegenerateSection,
   onUpdateConfig,
   onSetTrimStart,
   onSetTrimEnd,
@@ -402,6 +257,32 @@ export function TimelineDock({
   const seqScrollRef = useRef<HTMLDivElement>(null);
   const seqInnerRef = useRef<HTMLDivElement>(null);
   const seqAudioCanvasRef = useRef<HTMLCanvasElement>(null);
+  const [seqViewport, setSeqViewport] = useState<{ scrollLeft: number; viewWidth: number }>({
+    scrollLeft: 0,
+    viewWidth: 1200,
+  });
+  const masterWaveRafRef = useRef<number | null>(null);
+  const seqWaveRafRef = useRef<number | null>(null);
+  const masterWaveTimerRef = useRef<number | null>(null);
+  const seqWaveTimerRef = useRef<number | null>(null);
+  const masterWaveForceRef = useRef(false);
+  const seqWaveForceRef = useRef(false);
+  const masterWaveLastDrawRef = useRef(0);
+  const seqWaveLastDrawRef = useRef(0);
+  const masterWaveOptsRef = useRef<{
+    peaks: ArrayLike<number>;
+    duration: number;
+    playedSec: number;
+    trimStartSec: number;
+    trimEndSec: number;
+  } | null>(null);
+  const seqWaveOptsRef = useRef<{
+    peaks: ArrayLike<number>;
+    duration: number;
+    playedSec: number;
+    zoom: number;
+  }>({ peaks: [], duration: 1, playedSec: 0, zoom: 1 });
+  const seqScrollRafRef = useRef<number | null>(null);
 
   const genBtnRef = useRef<HTMLButtonElement>(null);
   const beatSyncBtnRef = useRef<HTMLDivElement>(null);
@@ -694,41 +575,148 @@ export function TimelineDock({
   }, [clipDuration, timelineZoom]);
 
   const trimmedWaveformSlice = useMemo(() => {
-    if (!audio || audio.duration <= 0) return [];
+    if (!audio || audio.duration <= 0) return new Float32Array(0);
     const peaks = audio.waveformPeaks;
     const startIdx = Math.max(0, Math.floor((config.trimStart / audio.duration) * peaks.length));
     const endIdx = Math.min(
       peaks.length,
       Math.max(startIdx + 12, Math.ceil((config.trimEnd / audio.duration) * peaks.length))
     );
-    return Array.from(peaks.slice(startIdx, endIdx));
+    return peaks.subarray(startIdx, endIdx);
   }, [audio, config.trimEnd, config.trimStart]);
 
   const playheadPct = Math.max(0, Math.min(100, (localTime / clipDuration) * 100));
 
-  // Render crisp Master Waveform canvas
+  const scheduleMasterWaveformDraw = useCallback((forceImmediate = false) => {
+    if (forceImmediate) {
+      masterWaveForceRef.current = true;
+      if (masterWaveTimerRef.current !== null) {
+        window.clearTimeout(masterWaveTimerRef.current);
+        masterWaveTimerRef.current = null;
+      }
+    }
+    if (masterWaveRafRef.current !== null) return;
+    masterWaveRafRef.current = window.requestAnimationFrame(() => {
+      masterWaveRafRef.current = null;
+      const opts = masterWaveOptsRef.current;
+      if (!opts) {
+        masterWaveForceRef.current = false;
+        return;
+      }
+      const force = masterWaveForceRef.current;
+      const now = performance.now();
+      const elapsed = now - masterWaveLastDrawRef.current;
+      if (!force && elapsed < 32) {
+        // Schedule trailing repaint so the final scrub/stop position is never dropped
+        if (masterWaveTimerRef.current === null) {
+          masterWaveTimerRef.current = window.setTimeout(() => {
+            masterWaveTimerRef.current = null;
+            scheduleMasterWaveformDraw(true);
+          }, Math.max(8, 34 - elapsed));
+        }
+        return;
+      }
+      masterWaveForceRef.current = false;
+      masterWaveLastDrawRef.current = now;
+      drawWaveformCanvas(masterCanvasRef.current, opts.peaks, {
+        duration: opts.duration,
+        playedSec: opts.playedSec,
+        trimStartSec: opts.trimStartSec,
+        trimEndSec: opts.trimEndSec,
+        showTrimHighlight: true,
+      });
+    });
+  }, []);
+
+  const scheduleSeqWaveformDraw = useCallback((forceImmediate = false) => {
+    if (forceImmediate) {
+      seqWaveForceRef.current = true;
+      if (seqWaveTimerRef.current !== null) {
+        window.clearTimeout(seqWaveTimerRef.current);
+        seqWaveTimerRef.current = null;
+      }
+    }
+    if (seqWaveRafRef.current !== null) return;
+    seqWaveRafRef.current = window.requestAnimationFrame(() => {
+      seqWaveRafRef.current = null;
+      const opts = seqWaveOptsRef.current;
+      const force = seqWaveForceRef.current;
+      const now = performance.now();
+      const elapsed = now - seqWaveLastDrawRef.current;
+      if (!force && elapsed < 32) {
+        // Schedule trailing repaint so the final scrub/stop position is never dropped
+        if (seqWaveTimerRef.current === null) {
+          seqWaveTimerRef.current = window.setTimeout(() => {
+            seqWaveTimerRef.current = null;
+            scheduleSeqWaveformDraw(true);
+          }, Math.max(8, 34 - elapsed));
+        }
+        return;
+      }
+      seqWaveForceRef.current = false;
+      seqWaveLastDrawRef.current = now;
+      drawWaveformCanvas(seqAudioCanvasRef.current, opts.peaks, {
+        duration: opts.duration,
+        playedSec: opts.playedSec,
+        showTrimHighlight: false,
+      });
+    });
+  }, []);
+
+  // Cancel any pending RAF redraws and trailing timers on unmount
   useEffect(() => {
-    if (collapsed || !audio || audio.duration <= 0) return;
-    drawWaveformCanvas(masterCanvasRef.current, Array.from(audio.waveformPeaks), {
+    return () => {
+      if (masterWaveRafRef.current !== null) window.cancelAnimationFrame(masterWaveRafRef.current);
+      if (seqWaveRafRef.current !== null) window.cancelAnimationFrame(seqWaveRafRef.current);
+      if (masterWaveTimerRef.current !== null) window.clearTimeout(masterWaveTimerRef.current);
+      if (seqWaveTimerRef.current !== null) window.clearTimeout(seqWaveTimerRef.current);
+      if (seqScrollRafRef.current !== null) window.cancelAnimationFrame(seqScrollRafRef.current);
+    };
+  }, []);
+
+  // Render crisp Master Waveform canvas (zero-copy + RAF-throttled)
+  useEffect(() => {
+    if (collapsed || !audio || audio.duration <= 0) {
+      masterWaveOptsRef.current = null;
+      return;
+    }
+    const prev = masterWaveOptsRef.current;
+    const structuralChange =
+      !prev ||
+      prev.peaks !== audio.waveformPeaks ||
+      prev.trimStartSec !== config.trimStart ||
+      prev.trimEndSec !== config.trimEnd;
+    masterWaveOptsRef.current = {
+      peaks: audio.waveformPeaks,
       duration: audio.duration,
       playedSec: currentTime,
       trimStartSec: config.trimStart,
       trimEndSec: config.trimEnd,
-      showTrimHighlight: true,
-    });
-  }, [audio, collapsed, config.trimEnd, config.trimStart, currentTime]);
+    };
+    scheduleMasterWaveformDraw(structuralChange);
+  }, [audio, collapsed, config.trimEnd, config.trimStart, currentTime, scheduleMasterWaveformDraw]);
 
-  // Render crisp Sequence Audio Slice Waveform canvas
+  // Render crisp Sequence Audio Slice Waveform canvas (zero-copy + RAF-throttled)
   useEffect(() => {
-    if (collapsed) return;
-    drawWaveformCanvas(seqAudioCanvasRef.current, trimmedWaveformSlice, {
+    if (collapsed) {
+      seqWaveLastDrawRef.current = 0;
+      return;
+    }
+    const prev = seqWaveOptsRef.current;
+    const structuralChange =
+      prev.peaks !== trimmedWaveformSlice ||
+      prev.duration !== clipDuration ||
+      prev.zoom !== timelineZoom;
+    seqWaveOptsRef.current = {
+      peaks: trimmedWaveformSlice,
       duration: clipDuration,
       playedSec: localTime,
-      showTrimHighlight: false,
-    });
-  }, [clipDuration, collapsed, localTime, timelineZoom, trimmedWaveformSlice]);
+      zoom: timelineZoom,
+    };
+    scheduleSeqWaveformDraw(structuralChange);
+  }, [clipDuration, collapsed, localTime, scheduleSeqWaveformDraw, timelineZoom, trimmedWaveformSlice]);
 
-  // Repaint canvases on container or zoomed inner track resize
+  // Track horizontal viewport dimensions & repaint canvases on resize (RAF-coalesced)
   useEffect(() => {
     if (collapsed) return;
     const observers: ResizeObserver[] = [];
@@ -736,17 +724,24 @@ export function TimelineDock({
     const seqEl = seqScrollRef.current;
     const innerEl = seqInnerRef.current;
 
+    const syncViewport = () => {
+      if (!seqEl) return;
+      if (seqScrollRafRef.current !== null) return;
+      seqScrollRafRef.current = window.requestAnimationFrame(() => {
+        seqScrollRafRef.current = null;
+        const nextLeft = seqEl.scrollLeft;
+        const nextW = Math.max(120, seqEl.clientWidth);
+        setSeqViewport((prev) =>
+          Math.abs(prev.scrollLeft - nextLeft) < 2 && Math.abs(prev.viewWidth - nextW) < 2
+            ? prev
+            : { scrollLeft: nextLeft, viewWidth: nextW }
+        );
+      });
+    };
+
     if (masterEl && typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(() => {
-        if (audio && audio.duration > 0) {
-          drawWaveformCanvas(masterCanvasRef.current, Array.from(audio.waveformPeaks), {
-            duration: audio.duration,
-            playedSec: currentTime,
-            trimStartSec: config.trimStart,
-            trimEndSec: config.trimEnd,
-            showTrimHighlight: true,
-          });
-        }
+        scheduleMasterWaveformDraw(true);
       });
       ro.observe(masterEl);
       observers.push(ro);
@@ -754,21 +749,56 @@ export function TimelineDock({
 
     if ((seqEl || innerEl) && typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(() => {
-        drawWaveformCanvas(seqAudioCanvasRef.current, trimmedWaveformSlice, {
-          duration: clipDuration,
-          playedSec: localTime,
-          showTrimHighlight: false,
-        });
+        syncViewport();
+        scheduleSeqWaveformDraw(true);
       });
       if (seqEl) ro.observe(seqEl);
       if (innerEl) ro.observe(innerEl);
       observers.push(ro);
     }
+    syncViewport();
 
     return () => {
       observers.forEach((ro) => ro.disconnect());
     };
-  }, [audio, clipDuration, collapsed, config.trimEnd, config.trimStart, currentTime, localTime, trimmedWaveformSlice]);
+  }, [collapsed, scheduleMasterWaveformDraw, scheduleSeqWaveformDraw]);
+
+  // Virtualize clip segments for large timelines (> 80 clips) with generous overscan
+  const visibleClipEntries = useMemo(() => {
+    if (clipSegments.length <= 80 || clipDuration <= 0) {
+      return clipSegments.map((seg, idx) => ({ seg, idx }));
+    }
+    const viewW = Math.max(120, seqViewport.viewWidth);
+    const totalW = Math.max(viewW, viewW * timelineZoom);
+    const overscanPx = Math.max(180, viewW * 0.25);
+    const visStartSec = Math.max(0, ((seqViewport.scrollLeft - overscanPx) / totalW) * clipDuration);
+    const visEndSec = Math.min(
+      clipDuration,
+      ((seqViewport.scrollLeft + viewW + overscanPx) / totalW) * clipDuration
+    );
+    const pinnedIds = new Set(effectiveSelectedIds);
+    if (clipDragHud?.clipId) pinnedIds.add(clipDragHud.clipId);
+
+    const out: { seg: (typeof clipSegments)[number]; idx: number }[] = [];
+    for (let idx = 0; idx < clipSegments.length; idx++) {
+      const seg = clipSegments[idx];
+      const clipId = mediaItems[seg.clipIndex]?.id;
+      const inView = seg.endSec >= visStartSec && seg.startSec <= visEndSec;
+      if (inView || (clipId && pinnedIds.has(clipId))) {
+        out.push({ seg, idx });
+      }
+    }
+    return out;
+  }, [
+    clipDragHud?.clipId,
+    clipDuration,
+    clipSegments,
+    effectiveSelectedIds,
+    mediaItems,
+    seqViewport.scrollLeft,
+    seqViewport.viewWidth,
+    timelineZoom,
+  ]);
 
   // Anchored zoom: preserve timeline second at anchor screen X when zoom changes
   const applyAnchoredZoom = useCallback(
@@ -866,8 +896,8 @@ export function TimelineDock({
   };
 
   const handleMasterPointerDown = (e: React.PointerEvent) => {
-    if (!audio || trimDragModeRef.current) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.button !== 0 || !audio || trimDragModeRef.current) return;
+    safeSetPointerCapture(e.currentTarget as HTMLElement, e.pointerId);
     scrubMasterAtClientX(e.clientX);
   };
 
@@ -887,13 +917,16 @@ export function TimelineDock({
     scrubMasterAtClientX(e.clientX);
   };
 
-  const handleMasterPointerUp = () => {
+  const handleMasterPointerUp = (e?: React.PointerEvent) => {
+    if (e) {
+      safeReleasePointerCapture(e.currentTarget as HTMLElement, e.pointerId);
+    }
     trimDragModeRef.current = null;
   };
 
   const handleSeqScrubPointerDown = (e: React.PointerEvent) => {
-    if (clipResizeRef.current || fxDragRef.current || ovDragRef.current) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.button !== 0 || clipResizeRef.current || fxDragRef.current || ovDragRef.current) return;
+    safeSetPointerCapture(e.currentTarget as HTMLElement, e.pointerId);
     scrubSequenceAtClientX(e.clientX);
   };
 
@@ -1002,581 +1035,67 @@ export function TimelineDock({
       )}
 
       {/* Row 1: Compact Single-Bar Timeline Tools + Selected Item + Beat Sync + Zoom */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 pb-1.5 border-b border-[#1E2330]">
-        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          {/* Collapse / Expand Timeline */}
-          <button
-            type="button"
-            onClick={() => setCollapsed((c) => !c)}
-            title={collapsed ? t.timelineExpandBtn : t.timelineCollapseBtn}
-            aria-label={collapsed ? t.timelineExpandBtn : t.timelineCollapseBtn}
-            className="p-1 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 text-gray-300 cursor-pointer transition-colors"
-          >
-            {collapsed ? (
-              <ChevronUp className="w-3.5 h-3.5 text-amber-400" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5 text-gray-400" />
-            )}
-          </button>
-
-          {/* Add Media */}
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 text-[11px] font-medium text-gray-200 cursor-pointer transition-colors whitespace-nowrap"
-          >
-            <Plus className="w-3 h-3 text-amber-400" aria-hidden="true" />
-            <span>{t.timelineAddMediaBtn}</span>
-          </button>
-
-          {/* Add Generator Portal Trigger */}
-          <button
-            ref={genBtnRef}
-            type="button"
-            onClick={() => {
-              const nextOpen = !genMenuOpen;
-              closeAllPopovers();
-              if (nextOpen) {
-                setGenCoords(openAnchoredPopover(genBtnRef.current, 320));
-                setGenMenuOpen(true);
-              }
-            }}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-cyan-500/50 bg-cyan-500/12 hover:bg-cyan-500/20 text-[11px] font-semibold text-cyan-200 cursor-pointer transition-colors whitespace-nowrap"
-          >
-            <Orbit className="w-3 h-3 text-cyan-300" aria-hidden="true" />
-            <span>+ {t.timelineAddGenBtn}</span>
-            <ChevronDown className="w-3 h-3 opacity-80" aria-hidden="true" />
-          </button>
-
-          <div className="h-4 w-px bg-[#262B38] mx-0.5 hidden sm:block" aria-hidden="true" />
-
-          {/* Dynamic Contextual Selection Bar: Selected FX Overlay OR Selected Clip */}
-          {selectedFx ? (
-            <div className="inline-flex items-center gap-1 rounded border border-cyan-500/50 bg-cyan-500/10 px-2 py-0.5">
-              <Layers className="w-3 h-3 text-cyan-300 shrink-0" aria-hidden="true" />
-              <span className="text-[11px] font-semibold text-cyan-200 max-w-[115px] truncate">
-                {selectedFx.name}
-              </span>
-              <select
-                value={selectedFx.blend}
-                onChange={(e) =>
-                  onUpdateFxOverlay(selectedFx.id, { blend: e.target.value as OverlayBlendMode })
-                }
-                aria-label={t.generatorModeLabel}
-                className="bg-[#0B0D11] border border-[#262B38] rounded px-1 py-0.5 text-[10px] text-gray-200 cursor-pointer"
-              >
-                <option value="screen">{t.overlayBlendScreen}</option>
-                <option value="lighter">{t.overlayBlendLighter}</option>
-                <option value="soft-light">{t.overlayBlendSoft}</option>
-              </select>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateFxOverlay(selectedFx.id, {
-                    durationSec: Math.max(0.4, Number((selectedFx.durationSec - 0.5).toFixed(2))),
-                  })
-                }
-                aria-label={t.trimMinusHalfAria}
-                className="p-0.5 rounded hover:bg-[#1E2330] text-gray-300 cursor-pointer"
-              >
-                <Minus className="w-3 h-3" />
-              </button>
-              <span className="text-[11px] font-mono tabular-nums text-cyan-200 px-0.5">
-                {selectedFx.durationSec.toFixed(1)}s
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateFxOverlay(selectedFx.id, {
-                    durationSec: Math.min(
-                      clipDuration,
-                      Number((selectedFx.durationSec + 0.5).toFixed(2))
-                    ),
-                  })
-                }
-                aria-label={t.trimPlusHalfAria}
-                className="p-0.5 rounded hover:bg-[#1E2330] text-gray-300 cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-              </button>
-              {selectedClip && (
-                <button
-                  type="button"
-                  onClick={() => onFitFxToSelectedClip(selectedFx.id)}
-                  className="px-1.5 py-0.5 rounded bg-[#0B0D11] border border-[#262B38] hover:border-cyan-400 text-[10px] text-cyan-200 cursor-pointer whitespace-nowrap"
-                >
-                  {t.fxSnapToClipBtn}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onInspectFx(selectedFx.id)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0B0D11] border border-[#262B38] hover:border-amber-500/60 text-[10px] font-medium text-gray-200 cursor-pointer"
-              >
-                <SlidersHorizontal className="w-2.5 h-2.5" aria-hidden="true" />
-                <span className="hidden md:inline">{t.inspectClipBtn}</span>
-              </button>
-            </div>
-          ) : (
-            <div className="inline-flex items-center gap-1 rounded border border-[#262B38] bg-[#141821] px-1.5 py-0.5">
-              <button
-                type="button"
-                disabled={mediaItems.length <= 1}
-                onClick={() => {
-                  if (mediaItems.length === 0) return;
-                  const prevIdx = (selectedIndex - 1 + mediaItems.length) % mediaItems.length;
-                  onSelectClip(mediaItems[prevIdx].id);
-                }}
-                title={t.timelinePrevClip}
-                aria-label={t.timelinePrevClip}
-                className="p-0.5 text-gray-400 hover:text-amber-300 disabled:opacity-30 cursor-pointer"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-
-              <select
-                value={selectedClip?.id || ''}
-                disabled={mediaItems.length === 0}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  if (nextId) onSelectClip(nextId);
-                }}
-                aria-label={t.timelineSelectedClipLabel}
-                className="bg-transparent text-[11px] font-medium text-gray-100 focus:outline-none max-w-[115px] sm:max-w-[155px] truncate cursor-pointer disabled:opacity-40"
-              >
-                {mediaItems.length === 0 ? (
-                  <option value="" className="bg-[#141821]">
-                    {t.timelineNoClipsOption}
-                  </option>
-                ) : (
-                  mediaItems.map((m, idx) => (
-                    <option key={m.id} value={m.id} className="bg-[#141821] text-gray-100">
-                      #{idx + 1} {m.fileName} ({m.durationSec.toFixed(1)}s)
-                    </option>
-                  ))
-                )}
-              </select>
-
-              <button
-                type="button"
-                disabled={mediaItems.length <= 1}
-                onClick={() => {
-                  if (mediaItems.length === 0) return;
-                  const nextIdx = (selectedIndex + 1) % mediaItems.length;
-                  onSelectClip(mediaItems[nextIdx].id);
-                }}
-                title={t.timelineNextClip}
-                aria-label={t.timelineNextClip}
-                className="p-0.5 text-gray-400 hover:text-amber-300 disabled:opacity-30 cursor-pointer"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-
-              {selectedClip && (
-                <>
-                  <div className="h-3.5 w-px bg-[#262B38] mx-0.5" aria-hidden="true" />
-                  <button
-                    type="button"
-                    onClick={() => setClipDuration(selectedClip.id, selectedClip.durationSec - 0.5)}
-                    aria-label={t.trimMinusHalfAria}
-                    className="p-0.5 rounded hover:bg-[#1E2330] text-gray-300 hover:text-amber-300 cursor-pointer"
-                  >
-                    <Minus className="w-3 h-3" />
-                  </button>
-                  <NumericDraftInput
-                    value={selectedClip.durationSec}
-                    min={0.5}
-                    max={120}
-                    step={0.5}
-                    decimals={1}
-                    onCommit={(val) => setClipDuration(selectedClip.id, val)}
-                    ariaLabel={t.clipDurationLabel}
-                    className="w-11 bg-[#0B0D11] border border-[#262B38] focus:border-amber-500 rounded px-1 py-0.5 text-center text-[11px] font-mono tabular-nums text-amber-300 focus:outline-none"
-                  />
-                  <span className="text-[10px] font-mono text-gray-500">s</span>
-                  <button
-                    type="button"
-                    onClick={() => setClipDuration(selectedClip.id, selectedClip.durationSec + 0.5)}
-                    aria-label={t.trimPlusHalfAria}
-                    className="p-0.5 rounded hover:bg-[#1E2330] text-gray-300 hover:text-amber-300 cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                  </button>
-
-                  {/* Quick Outgoing Transition selector right on bar */}
-                  {mediaItems.length > 1 && (
-                    <select
-                      value={
-                        config.slideshowMode === 'custom_durations' || config.slideshowMode === 'manual'
-                          ? selectedClip.transitionOut
-                          : config.transitionType
-                      }
-                      onChange={(e) =>
-                        onSetClipTransition(
-                          selectedClip.id,
-                          e.target.value as SlideTransitionType,
-                          false
-                        )
-                      }
-                      aria-label={t.clipTransitionLabel}
-                      title={t.clipTransitionLabel}
-                      className="hidden sm:inline-block bg-[#0B0D11] border border-[#262B38] rounded px-1 py-0.5 text-[10px] text-amber-200 cursor-pointer max-w-[82px]"
-                    >
-                      {transitionOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {activeLoopSeg && selectedLoopSegIdx !== null && onMaterializeLoopSegment && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onMaterializeLoopSegment(selectedLoopSegIdx);
-                        setSelectedLoopSegIdx(null);
-                      }}
-                      title={t.loopSegmentNotice}
-                      className="px-1.5 py-0.5 rounded border border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-[10px] font-semibold text-amber-200 cursor-pointer whitespace-nowrap"
-                    >
-                      {t.materializeLoopBtn}
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => onUpdateClip(selectedClip.id, { locked: !selectedClip.locked })}
-                    title={selectedClip.locked ? t.clipUnlockBtn : t.clipLockBtn}
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium cursor-pointer transition-colors ${
-                      selectedClip.locked
-                        ? 'bg-cyan-500/20 border-cyan-400/75 text-cyan-200'
-                        : 'bg-[#0B0D11] border-[#262B38] hover:border-cyan-500/60 text-gray-300 hover:text-cyan-200'
-                    }`}
-                  >
-                    {selectedClip.locked ? (
-                      <Lock className="w-2.5 h-2.5" aria-hidden="true" />
-                    ) : (
-                      <Unlock className="w-2.5 h-2.5" aria-hidden="true" />
-                    )}
-                    <span className="hidden lg:inline">
-                      {selectedClip.locked ? t.clipLockedBadge : t.clipLockBtn}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onInspectClip(selectedClip.id)}
-                    title={t.inspectClipBtn}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0B0D11] border border-[#262B38] hover:border-amber-500/60 text-[10px] font-medium text-gray-300 hover:text-amber-300 cursor-pointer"
-                  >
-                    <SlidersHorizontal className="w-2.5 h-2.5" aria-hidden="true" />
-                    <span className="hidden md:inline">{t.inspectClipBtn}</span>
-                  </button>
-                  {effectiveSelectedIds.length > 1 && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/45 text-[10px] font-mono text-amber-200 whitespace-nowrap">
-                      {effectiveSelectedIds.length} {t.timelineSelectedCount}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
-          )}
-
-          {/* Core NLE Edit Tools */}
-          {!selectedFx && onAutoReplaceClip && (
-            <button
-              type="button"
-              onClick={() => {
-                const targetId = selectedClipId || mediaItems[0]?.id;
-                if (targetId) onAutoReplaceClip(targetId);
-              }}
-              disabled={mediaItems.length === 0}
-              title={t.autoReplaceClipTitle}
-              aria-label={t.autoReplaceClipBtn}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#262B38] bg-[#141821] hover:border-cyan-500/60 hover:text-cyan-200 disabled:opacity-35 text-[11px] font-medium text-gray-200 cursor-pointer transition-colors"
-            >
-              <RefreshCw className="w-3 h-3 text-cyan-400" aria-hidden="true" />
-              <span className="hidden lg:inline">{t.autoReplaceClipBtn}</span>
-            </button>
-          )}
-
-          {!selectedFx && (
-            <button
-              type="button"
-              onClick={onSplitClipAtPlayhead}
-              disabled={mediaItems.length === 0}
-              title={`${t.splitClipBtn} (S)`}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 disabled:opacity-35 text-[11px] font-medium text-gray-200 cursor-pointer transition-colors"
-            >
-              <Scissors className="w-3 h-3 text-amber-400" aria-hidden="true" />
-              <span className="hidden xl:inline">{t.splitClipBtn}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              if (selectedFx) {
-                onDuplicateFxOverlay(selectedFx.id);
-              } else {
-                const targetId = selectedClipId || mediaItems[0]?.id;
-                if (targetId) onDuplicateClip(targetId);
-              }
-            }}
-            disabled={!selectedFx && mediaItems.length === 0}
-            title={`${t.duplicateClipLabel} (Ctrl+D)`}
-            aria-label={t.duplicateClipLabel}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/60 disabled:opacity-35 text-[11px] font-medium text-gray-200 cursor-pointer transition-colors"
-          >
-            <Copy className="w-3 h-3 text-gray-300" aria-hidden="true" />
-            <span className="hidden xl:inline">{t.duplicateSelectedBtn}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onRippleDeleteSelected}
-            disabled={!selectedFx && !selectedClipId && mediaItems.length === 0}
-            title={`${t.rippleDeleteBtn} (Del)`}
-            aria-label={t.rippleDeleteBtn}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#262B38] bg-[#141821] hover:border-rose-500/60 disabled:opacity-35 text-[11px] font-medium text-gray-200 cursor-pointer transition-colors"
-          >
-            <Trash2 className="w-3 h-3 text-rose-400" aria-hidden="true" />
-            <span className="hidden xl:inline">{t.rippleDeleteBtn}</span>
-          </button>
-        </div>
-
-        {/* Right Side Controls: Timing Mode + Auto Beat Sync + Snap + Zoom + Auto-Follow + More */}
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {onChangeSlideshowMode && (
-            <select
-              value={config.slideshowMode}
-              onChange={(e) => onChangeSlideshowMode(e.target.value as SlideshowMode)}
-              title={t.slideshowModeLabel}
-              aria-label={t.slideshowModeLabel}
-              className={`rounded border px-1.5 py-1 text-[11px] font-medium cursor-pointer focus:outline-none ${
-                config.slideshowMode === 'manual'
-                  ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200'
-                  : 'border-amber-500/60 bg-amber-500/15 text-amber-300'
-              }`}
-            >
-              <option value="manual" className="bg-[#141821] text-gray-100">
-                {t.slideshowManual}
-              </option>
-              <option value="custom_durations" className="bg-[#141821] text-gray-100">
-                {t.slideshowCustom}
-              </option>
-              <option value="even" className="bg-[#141821] text-gray-100">
-                {t.slideshowEven}
-              </option>
-              <option value="fixed" className="bg-[#141821] text-gray-100">
-                {t.slideshowFixed}
-              </option>
-              <option value="beat_cut" className="bg-[#141821] text-gray-100">
-                {t.slideshowBeatCut}
-              </option>
-            </select>
-          )}
-
-          {audio && (
-            <div ref={beatSyncBtnRef} className="inline-flex rounded border border-amber-500/55 bg-amber-500/15 overflow-hidden">
-              <button
-                type="button"
-                onClick={() =>
-                  onAutoBeatSyncClips('fit_track', beatSyncMotion, 'energy_arrangement')
-                }
-                disabled={mediaItems.length === 0}
-                title={t.autoBeatSyncHint}
-                className="inline-flex items-center gap-1 px-2 py-1 hover:bg-amber-500/25 disabled:opacity-35 text-[11px] font-semibold text-amber-300 cursor-pointer transition-colors whitespace-nowrap"
-              >
-                <Sparkles className="w-3 h-3" aria-hidden="true" />
-                <span>{t.autoBeatSyncBtn}</span>
-                {trackBpm > 0 && (
-                  <span className="font-mono text-[10px] text-amber-200/90 hidden xl:inline">
-                    · {trackBpm}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const nextOpen = !beatSyncOpen;
-                  closeAllPopovers();
-                  if (nextOpen) {
-                    setBeatSyncCoords(openAnchoredPopover(beatSyncBtnRef.current, 260));
-                    setBeatSyncOpen(true);
-                  }
-                }}
-                aria-label={t.beatSyncTitle}
-                className="px-1 border-l border-amber-500/35 hover:bg-amber-500/25 text-amber-300 cursor-pointer"
-              >
-                <ChevronDown className="w-3 h-3" />
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={onToggleSnapToBeats}
-            title={t.snapBeatsLabel}
-            aria-label={t.snapBeatsLabel}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
-              config.snapToBeats
-                ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
-                : 'border-[#262B38] bg-[#141821] text-gray-300 hover:border-gray-500'
-            }`}
-          >
-            <Magnet className="w-3 h-3" aria-hidden="true" />
-            <span className="hidden lg:inline">{t.snapBeatsLabel}</span>
-          </button>
-
-          {onToggleStretchMode && config.slideshowMode === 'manual' && (
-            <button
-              type="button"
-              onClick={onToggleStretchMode}
-              title={t.timelineStretchModeTitle}
-              aria-label={t.timelineStretchModeTitle}
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer transition-colors ${
-                config.timelineStretchMode === 'overlap'
-                  ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
-                  : 'border-[#262B38] bg-[#141821] text-gray-300 hover:border-amber-500/50'
-              }`}
-            >
-              <ArrowLeftRight className="w-3 h-3" aria-hidden="true" />
-              <span className="hidden xl:inline">
-                {config.timelineStretchMode === 'overlap'
-                  ? t.timelineStretchOverlapLabel
-                  : t.timelineStretchPushLabel}
-              </span>
-            </button>
-          )}
-
-          {onToggleAutoRipple && config.slideshowMode === 'manual' && (
-            <button
-              type="button"
-              onClick={onToggleAutoRipple}
-              title={t.timelineAutoShiftFitTitle}
-              aria-label={t.timelineAutoShiftFitTitle}
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
-                config.autoRippleOnDelete !== false
-                  ? 'border-emerald-500/55 bg-emerald-500/15 text-emerald-200'
-                  : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
-              }`}
-            >
-              <span>{t.timelineAutoShiftFitLabel}</span>
-            </button>
-          )}
-
-          {onCloseAllGaps && config.slideshowMode === 'manual' && manualGaps.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onCloseAllGaps(true)}
-              title={t.timelineCloseAllGapsBtn}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-500/55 bg-amber-500/15 hover:bg-amber-500/25 text-[11px] font-medium text-amber-200 cursor-pointer transition-colors whitespace-nowrap"
-            >
-              <span>{t.timelineCloseAllGapsBtn}</span>
-              <span className="font-mono text-[10px] opacity-85">({manualGaps.length})</span>
-            </button>
-          )}
-
-          {/* Zoom + Follow Controls */}
-          {!collapsed && (
-            <div className="flex items-center gap-1 pl-1 border-l border-[#262B38]">
-              <button
-                type="button"
-                onClick={() => setFollowPlayhead((f) => !f)}
-                title={t.timelineFollowPlayhead}
-                aria-label={t.timelineFollowPlayhead}
-                className={`p-1 rounded border cursor-pointer transition-colors ${
-                  followPlayhead
-                    ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-300'
-                    : 'border-[#262B38] bg-[#141821] text-gray-400 hover:text-gray-200'
-                }`}
-              >
-                <Crosshair className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() => applyAnchoredZoom(timelineZoom - 0.5)}
-                disabled={timelineZoom <= 1}
-                title={t.timelineZoomOut}
-                aria-label={t.timelineZoomOut}
-                className="p-0.5 rounded border border-[#262B38] bg-[#141821] text-gray-300 hover:border-gray-500 disabled:opacity-35 cursor-pointer"
-              >
-                <ZoomOut className="w-3 h-3" />
-              </button>
-              <input
-                type="range"
-                min={1}
-                max={16}
-                step={0.5}
-                value={timelineZoom}
-                onChange={(e) => applyAnchoredZoom(Number(e.target.value))}
-                className="w-14 studio-slider"
-                aria-label={t.timelineZoomLabel}
-              />
-              <button
-                type="button"
-                onClick={() => applyAnchoredZoom(timelineZoom + 0.5)}
-                disabled={timelineZoom >= 16}
-                title={t.timelineZoomIn}
-                aria-label={t.timelineZoomIn}
-                className="p-0.5 rounded border border-[#262B38] bg-[#141821] text-gray-300 hover:border-gray-500 disabled:opacity-35 cursor-pointer"
-              >
-                <ZoomIn className="w-3 h-3" />
-              </button>
-              <span className="text-[10px] font-mono tabular-nums text-gray-300 w-7 text-right">
-                {timelineZoom}×
-              </span>
-              {timelineZoom > 1 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => applyAnchoredZoom(1)}
-                    title={t.timelineFitAll}
-                    className="px-1 py-0.5 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/50 text-[10px] text-gray-300 cursor-pointer"
-                  >
-                    1×
-                  </button>
-                  <button
-                    type="button"
-                    onClick={jumpScrollToPlayhead}
-                    title={t.timelineJumpPlayhead}
-                    aria-label={t.timelineJumpPlayhead}
-                    className="p-0.5 rounded border border-[#262B38] bg-[#141821] hover:border-amber-500/50 text-amber-300 cursor-pointer"
-                  >
-                    <Maximize2 className="w-3 h-3" />
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-
-          {/* More Overflow Trigger (Portal Menu) */}
-          <button
-            ref={moreBtnRef}
-            type="button"
-            onClick={() => {
-              const nextOpen = !moreMenuOpen;
-              closeAllPopovers();
-              if (nextOpen) {
-                setMoreCoords(openAnchoredPopover(moreBtnRef.current, 210));
-                setMoreMenuOpen(true);
-              }
-            }}
-            title={t.timelineMoreBtn}
-            aria-label={t.timelineMoreBtn}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#262B38] bg-[#141821] hover:border-gray-500 text-[11px] font-medium text-gray-300 cursor-pointer transition-colors"
-          >
-            <MoreHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-            {config.manualBeatMarkers.length > 0 && (
-              <span className="font-mono text-[10px] text-cyan-300">
-                {config.manualBeatMarkers.length}
-              </span>
-            )}
-          </button>
-        </div>
-      </div>
+      <TimelineToolbar
+        t={t}
+        audio={audio}
+        mediaItems={mediaItems}
+        config={config}
+        clipDuration={clipDuration}
+        collapsed={collapsed}
+        setCollapsed={setCollapsed}
+        followPlayhead={followPlayhead}
+        setFollowPlayhead={setFollowPlayhead}
+        timelineZoom={timelineZoom}
+        manualGaps={manualGaps}
+        selectedClip={selectedClip}
+        selectedClipId={selectedClipId}
+        effectiveSelectedIds={effectiveSelectedIds}
+        selectedFx={selectedFx}
+        selectedIndex={selectedIndex}
+        selectedLoopSegIdx={selectedLoopSegIdx}
+        setSelectedLoopSegIdx={setSelectedLoopSegIdx}
+        activeLoopSeg={activeLoopSeg}
+        beatSyncMotion={beatSyncMotion}
+        beatSyncOpen={beatSyncOpen}
+        setBeatSyncOpen={setBeatSyncOpen}
+        setBeatSyncCoords={setBeatSyncCoords}
+        genMenuOpen={genMenuOpen}
+        setGenMenuOpen={setGenMenuOpen}
+        setGenCoords={setGenCoords}
+        moreMenuOpen={moreMenuOpen}
+        setMoreMenuOpen={setMoreMenuOpen}
+        setMoreCoords={setMoreCoords}
+        fileInputRef={fileInputRef}
+        genBtnRef={genBtnRef}
+        beatSyncBtnRef={beatSyncBtnRef}
+        moreBtnRef={moreBtnRef}
+        trackBpm={trackBpm}
+        transitionOptions={transitionOptions}
+        openAnchoredPopover={openAnchoredPopover}
+        closeAllPopovers={closeAllPopovers}
+        applyAnchoredZoom={applyAnchoredZoom}
+        jumpScrollToPlayhead={jumpScrollToPlayhead}
+        setClipDuration={setClipDuration}
+        onSelectClip={onSelectClip}
+        onInspectClip={onInspectClip}
+        onInspectFx={onInspectFx}
+        onUpdateClip={onUpdateClip}
+        onCloseAllGaps={onCloseAllGaps}
+        onSplitClipAtPlayhead={onSplitClipAtPlayhead}
+        onDuplicateClip={onDuplicateClip}
+        onAutoReplaceClip={onAutoReplaceClip}
+        onRippleDeleteSelected={onRippleDeleteSelected}
+        onSetClipTransition={onSetClipTransition}
+        onMaterializeLoopSegment={onMaterializeLoopSegment}
+        onAutoBeatSyncClips={onAutoBeatSyncClips}
+        onUpdateFxOverlay={onUpdateFxOverlay}
+        onDuplicateFxOverlay={onDuplicateFxOverlay}
+        onFitFxToSelectedClip={onFitFxToSelectedClip}
+        onToggleSnapToBeats={onToggleSnapToBeats}
+        onToggleAutoRipple={onToggleAutoRipple}
+        onToggleStretchMode={onToggleStretchMode}
+        onChangeSlideshowMode={onChangeSlideshowMode}
+      />
 
       {/* Expanded Timeline Rows (Master Overview + Multi-Track Sequence) */}
       {!collapsed && (
@@ -1620,9 +1139,10 @@ export function TimelineDock({
                     aria-valuenow={Number(config.trimStart.toFixed(2))}
                     onKeyDown={(e) => handleTrimKeyDown('in', e)}
                     onPointerDown={(e) => {
+                      if (e.button !== 0) return;
                       e.stopPropagation();
                       trimDragModeRef.current = 'in';
-                      masterTimelineRef.current?.setPointerCapture(e.pointerId);
+                      safeSetPointerCapture(masterTimelineRef.current, e.pointerId);
                     }}
                     title={`${t.trimStartLabel}: ${config.trimStart.toFixed(1)}s`}
                     className="pointer-events-auto absolute top-0 bottom-0 left-0 w-6 -ml-3 flex items-center justify-center cursor-ew-resize z-20 focus:outline-none group"
@@ -1638,9 +1158,10 @@ export function TimelineDock({
                     aria-valuenow={Number(config.trimEnd.toFixed(2))}
                     onKeyDown={(e) => handleTrimKeyDown('out', e)}
                     onPointerDown={(e) => {
+                      if (e.button !== 0) return;
                       e.stopPropagation();
                       trimDragModeRef.current = 'out';
-                      masterTimelineRef.current?.setPointerCapture(e.pointerId);
+                      safeSetPointerCapture(masterTimelineRef.current, e.pointerId);
                     }}
                     title={`${t.trimEndLabel}: ${config.trimEnd.toFixed(1)}s`}
                     className="pointer-events-auto absolute top-0 bottom-0 right-0 w-6 -mr-3 flex items-center justify-center cursor-ew-resize z-20 focus:outline-none group"
@@ -1788,6 +1309,21 @@ export function TimelineDock({
             <div
               ref={seqScrollRef}
               className="flex-1 min-w-0 overflow-x-auto rounded-md border border-[#262B38] bg-[#0B0D11] relative"
+              onScroll={(e) => {
+                if (clipSegments.length <= 80) return;
+                const el = e.currentTarget;
+                if (seqScrollRafRef.current !== null) return;
+                seqScrollRafRef.current = window.requestAnimationFrame(() => {
+                  seqScrollRafRef.current = null;
+                  const nextLeft = el.scrollLeft;
+                  const nextW = Math.max(120, el.clientWidth);
+                  setSeqViewport((prev) =>
+                    Math.abs(prev.scrollLeft - nextLeft) < 2 && Math.abs(prev.viewWidth - nextW) < 2
+                      ? prev
+                      : { scrollLeft: nextLeft, viewWidth: nextW }
+                  );
+                });
+              }}
               onWheel={(e) => {
                 if (e.ctrlKey || e.metaKey) {
                   e.preventDefault();
@@ -1936,1216 +1472,96 @@ export function TimelineDock({
                   }
 
                   if (tr.id === 'clips') {
-                    const isManualMode = config.slideshowMode === 'manual';
-                    const resolveDropInfo = (clientX: number) => {
-                      const rect = seqInnerRef.current?.getBoundingClientRect();
-                      if (!rect || rect.width <= 0) {
-                        return {
-                          dropSec: localTime,
-                          previewPct: playheadPct,
-                          anchoredToPlayhead: false,
-                        };
-                      }
-                      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-                      const rawSec = Math.max(0, Number((ratio * clipDuration).toFixed(2)));
-                      const gapHit = isManualMode
-                        ? manualGaps.find(
-                            (g) => rawSec >= g.startSec - 0.06 && rawSec <= g.endSec + 0.06
-                          )
-                        : undefined;
-                      if (gapHit) {
-                        const clampedGapSec = Math.max(
-                          gapHit.startSec,
-                          Math.min(Math.max(gapHit.startSec, gapHit.endSec - 0.02), rawSec)
-                        );
-                        return {
-                          dropSec: Number(clampedGapSec.toFixed(2)),
-                          previewPct: Math.max(
-                            0,
-                            Math.min(100, (gapHit.startSec / clipDuration) * 100)
-                          ),
-                          anchoredToPlayhead: false,
-                          gapStartPct: (gapHit.startSec / clipDuration) * 100,
-                          gapWidthPct: (gapHit.durSec / clipDuration) * 100,
-                          gapDurSec: gapHit.durSec,
-                        };
-                      }
-                      const overExisting =
-                        isManualMode &&
-                        clipSegments.some(
-                          (s) => rawSec > s.startSec + 0.04 && rawSec < s.endSec - 0.04
-                        );
-                      if (overExisting) {
-                        return {
-                          dropSec: rawSec,
-                          previewPct: playheadPct,
-                          anchoredToPlayhead: true,
-                        };
-                      }
-                      let snappedSec = rawSec;
-                      if (config.snapToBeats && relSnapPoints.length > 0) {
-                        snappedSec = snapTimeToBeat(rawSec, relSnapPoints, 0.22);
-                      }
-                      const finalSec = Math.max(0, Number(snappedSec.toFixed(2)));
-                      return {
-                        dropSec: finalSec,
-                        previewPct: Math.max(0, Math.min(100, (finalSec / clipDuration) * 100)),
-                        anchoredToPlayhead: false,
-                      };
-                    };
-
                     return (
-                      <div
+                      <TimelineClipsTrack
                         key={tr.id}
-                        style={{ height: `${tr.heightPx}px` }}
-                        onDragOver={(e) => {
-                          const hasBin = e.dataTransfer.types.includes('application/x-neuromicon-bin-id');
-                          const hasFiles = e.dataTransfer.types.includes('Files');
-                          if (!hasBin && !hasFiles) return;
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = 'copy';
-                          const info = resolveDropInfo(e.clientX);
-                          setClipDropPreview({
-                            pct: info.previewPct,
-                            anchoredToPlayhead: info.anchoredToPlayhead,
-                            gapStartPct: info.gapStartPct,
-                            gapWidthPct: info.gapWidthPct,
-                            gapDurSec: info.gapDurSec,
-                          });
-                        }}
-                        onDragLeave={(e) => {
-                          if (
-                            e.currentTarget === e.target ||
-                            !e.currentTarget.contains(e.relatedTarget as Node | null)
-                          ) {
-                            setClipDropPreview(null);
-                          }
-                        }}
-                        onDrop={(e) => {
-                          const binId = e.dataTransfer.getData('application/x-neuromicon-bin-id');
-                          const files = Array.from(e.dataTransfer.files || []);
-                          if (!binId && files.length === 0) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          const info = resolveDropInfo(e.clientX);
-                          setClipDropPreview(null);
-                          if (binId && onDropBinItemToTimeline) {
-                            onDropBinItemToTimeline(binId, info.dropSec);
-                          } else if (files.length > 0) {
-                            if (onDropFilesToTimeline) {
-                              onDropFilesToTimeline(files, info.dropSec);
-                            } else {
-                              onVisualFiles(files);
-                            }
-                          }
-                        }}
-                        onPointerDown={(e) => {
-                          if (e.target === e.currentTarget) {
-                            handleSeqScrubPointerDown(e);
-                          }
-                        }}
-                        className={`relative overflow-hidden transition-colors ${
-                          clipDropPreview !== null
-                            ? 'bg-amber-500/10 ring-1 ring-inset ring-amber-400/70'
-                            : 'bg-[#0B0D11]'
-                        }`}
-                      >
-                        {clipDropPreview !== null &&
-                          clipDropPreview.gapWidthPct !== undefined &&
-                          clipDropPreview.gapStartPct !== undefined && (
-                            <div
-                              className="absolute top-0 bottom-0 bg-emerald-500/20 border-x border-emerald-400/80 z-[25] pointer-events-none flex items-center justify-center overflow-hidden"
-                              style={{
-                                left: `${clipDropPreview.gapStartPct}%`,
-                                width: `${clipDropPreview.gapWidthPct}%`,
-                              }}
-                            >
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-500 text-zinc-950 text-[8.5px] font-mono font-bold shadow whitespace-nowrap">
-                                {t.timelineDropFillGapBadge} {clipDropPreview.gapDurSec?.toFixed(1)}s
-                              </span>
-                            </div>
-                          )}
-
-                        {clipDropPreview !== null && clipDropPreview.gapWidthPct === undefined && (
-                          <div
-                            className="absolute top-0 bottom-0 w-0.5 bg-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.95)] z-30 pointer-events-none"
-                            style={{ left: `${clipDropPreview.pct}%` }}
-                          >
-                            {clipDropPreview.anchoredToPlayhead && (
-                              <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-amber-500 text-zinc-950 text-[8px] font-mono font-bold shadow whitespace-nowrap">
-                                ▶+
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        {isManualMode &&
-                          onCloseTimelineGap &&
-                          manualGaps.map((gap) => {
-                            const gapLeftPct = (gap.startSec / clipDuration) * 100;
-                            const gapWidthPct = Math.max(
-                              0,
-                              Math.min(100 - gapLeftPct, (gap.durSec / clipDuration) * 100)
-                            );
-                            if (gapWidthPct < 0.8) return null;
-                            return (
-                              <button
-                                key={`gap-${gap.startSec}-${gap.endSec}`}
-                                type="button"
-                                onPointerDown={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onCloseTimelineGap(gap.startSec, gap.endSec);
-                                }}
-                                style={{ left: `${gapLeftPct}%`, width: `${gapWidthPct}%` }}
-                                title={`${t.timelineCloseGapBtn} (${gap.durSec.toFixed(1)}s)`}
-                                className="absolute top-1 bottom-1 border border-dashed border-[#2C3447] hover:border-amber-400/75 bg-[#121620]/55 hover:bg-amber-500/15 rounded-xs z-10 flex items-center justify-center gap-1 text-[8.5px] font-mono text-gray-400 hover:text-amber-200 cursor-pointer transition-colors overflow-hidden px-1"
-                              >
-                                <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                <span className="truncate">{gap.durSec.toFixed(1)}s</span>
-                              </button>
-                            );
-                          })}
-
-                        {clipSegments.length > 0 ? (
-                          clipSegments.map((seg, idx) => {
-                            const clip = mediaItems[seg.clipIndex];
-                            if (!clip) return null;
-                            const segDur = seg.endSec - seg.startSec;
-                            const leftPct = Math.max(0, Math.min(100, (seg.startSec / clipDuration) * 100));
-                            const widthPct = Math.max(0, Math.min(100 - leftPct, (segDur / clipDuration) * 100));
-                            const isSelected = !selectedFx && effectiveSelectedIds.includes(clip.id);
-                            const isPlayheadInside =
-                              localTime >= seg.startSec && localTime < seg.endSec + 0.001;
-                            const isDragOver =
-                              dragOverIndex === seg.clipIndex && dragIndex !== seg.clipIndex;
-                            const prevSeg = idx > 0 ? clipSegments[idx - 1] : null;
-                            const nextSeg = idx < clipSegments.length - 1 ? clipSegments[idx + 1] : null;
-                            const isTouchingNext = Boolean(
-                              nextSeg && nextSeg.startSec - seg.endSec <= 0.08
-                            );
-                            const prevLimitSec = prevSeg ? prevSeg.endSec : 0;
-                            const nextLimitSec = nextSeg
-                              ? nextSeg.startSec
-                              : audio
-                                ? clipDuration
-                                : 3600;
-                            const segLeftPct = (seg.endSec / clipDuration) * 100;
-                            const activeHud =
-                              clipDragHud && clipDragHud.clipId === clip.id ? clipDragHud : null;
-
-                            return (
-                              <React.Fragment key={`${clip.id}-${idx}`}>
-                                <div
-                                  draggable={!isManualMode && !seg.isLoopRepeat}
-                                  onDragStart={() => {
-                                    if (!isManualMode) setDragIndex(seg.clipIndex);
-                                  }}
-                                  onDragOver={(e) => {
-                                    if (isManualMode) return;
-                                    e.preventDefault();
-                                    setDragOverIndex(seg.clipIndex);
-                                  }}
-                                  onDragLeave={() => setDragOverIndex(null)}
-                                  onDrop={(e) => {
-                                    if (isManualMode) return;
-                                    if (dragIndex !== null && dragIndex !== seg.clipIndex) {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      onReorderClip(dragIndex, seg.clipIndex);
-                                    }
-                                    setDragIndex(null);
-                                    setDragOverIndex(null);
-                                  }}
-                                  onDragEnd={() => {
-                                    setDragIndex(null);
-                                    setDragOverIndex(null);
-                                  }}
-                                  onPointerDown={(e) => {
-                                    if (!isManualMode) return;
-                                    e.stopPropagation();
-                                    setSelectedLoopSegIdx(null);
-                                    if (e.metaKey || e.ctrlKey || e.shiftKey) {
-                                      lastDragMovedRef.current = false;
-                                      return;
-                                    }
-                                    const activeGroupIds = effectiveSelectedIds.includes(clip.id)
-                                      ? effectiveSelectedIds
-                                      : [clip.id];
-                                    if (!effectiveSelectedIds.includes(clip.id)) {
-                                      onSelectClip(clip.id);
-                                    }
-                                    const groupSegs = clipSegments.filter((s) =>
-                                      activeGroupIds.includes(mediaItems[s.clipIndex]?.id || '')
-                                    );
-                                    const groupStartSec =
-                                      groupSegs.length > 0
-                                        ? Math.min(...groupSegs.map((s) => s.startSec))
-                                        : seg.startSec;
-                                    const groupTotalDurSec =
-                                      groupSegs.length > 0
-                                        ? groupSegs.reduce((sum, s) => sum + (s.endSec - s.startSec), 0)
-                                        : segDur;
-                                    if (onMoveClipGroup || onMoveClipPosition) {
-                                      lastDragMovedRef.current = false;
-                                      clipResizeRef.current = {
-                                        clipId: clip.id,
-                                        mode: 'move',
-                                        kind: clip.kind,
-                                        segStartSec: seg.startSec,
-                                        groupClipIds: activeGroupIds,
-                                        groupStartSec,
-                                        groupTotalDurSec,
-                                        origSourceStartSec: clip.sourceStartSec || 0,
-                                        playbackRate: clip.playbackRate || 1,
-                                        startX: e.clientX,
-                                        startDur: segDur,
-                                        prevLimitSec,
-                                        nextLimitSec,
-                                        trackScaleSec: clipDuration,
-                                        hasMoved: false,
-                                      };
-                                      e.currentTarget.setPointerCapture(e.pointerId);
-                                    }
-                                  }}
-                                  onPointerMove={(e) => {
-                                    const drag = clipResizeRef.current;
-                                    if (!drag || drag.clipId !== clip.id) return;
-                                    if ((e.buttons & 1) === 0) return;
-                                    if (drag.mode === 'move' && (onMoveClipGroup || onMoveClipPosition)) {
-                                      if (!drag.hasMoved && Math.abs(e.clientX - drag.startX) < 3) {
-                                        return;
-                                      }
-                                      drag.hasMoved = true;
-                                      lastDragMovedRef.current = true;
-                                      const seqW =
-                                        seqInnerRef.current?.getBoundingClientRect().width || 600;
-                                      const deltaSec =
-                                        ((e.clientX - drag.startX) / seqW) * drag.trackScaleSec;
-                                      const baseStart = drag.groupStartSec ?? drag.segStartSec;
-                                      const totalDur = drag.groupTotalDurSec ?? drag.startDur;
-                                      const proposed = Math.max(0, baseStart + deltaSec);
-                                      if (onMoveClipGroup && drag.groupClipIds && drag.groupClipIds.length > 0) {
-                                        onMoveClipGroup(drag.groupClipIds, proposed);
-                                      } else if (onMoveClipPosition) {
-                                        onMoveClipPosition(clip.id, proposed);
-                                      }
-                                      setClipDragHud({
-                                        clipId: clip.id,
-                                        mode: 'move',
-                                        startSec: Number(proposed.toFixed(1)),
-                                        endSec: Number((proposed + totalDur).toFixed(1)),
-                                        durSec: Number(totalDur.toFixed(1)),
-                                      });
-                                    }
-                                  }}
-                                  onPointerUp={(e) => {
-                                    if (clipResizeRef.current?.clipId === clip.id) {
-                                      e.stopPropagation();
-                                      lastDragMovedRef.current = clipResizeRef.current.hasMoved;
-                                      clipResizeRef.current = null;
-                                      setClipDragHud(null);
-                                    }
-                                  }}
-                                  onPointerCancel={() => {
-                                    if (clipResizeRef.current?.clipId === clip.id) {
-                                      clipResizeRef.current = null;
-                                      setClipDragHud(null);
-                                    }
-                                  }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (lastDragMovedRef.current) {
-                                      lastDragMovedRef.current = false;
-                                      return;
-                                    }
-                                    onSelectClip(clip.id, {
-                                      shiftKey: e.shiftKey,
-                                      metaKey: e.metaKey,
-                                      ctrlKey: e.ctrlKey,
-                                    });
-                                    setSelectedLoopSegIdx(seg.isLoopRepeat ? idx : null);
-                                  }}
-                                  onDoubleClick={(e) => {
-                                    e.stopPropagation();
-                                    onSelectClip(clip.id);
-                                    setSelectedLoopSegIdx(seg.isLoopRepeat ? idx : null);
-                                    jumpToClipStart(clip.id);
-                                  }}
-                                  style={{
-                                    left: `${leftPct}%`,
-                                    width: `${widthPct}%`,
-                                    minWidth: widthPct > 0.05 && leftPct < 99.6 ? '3px' : undefined,
-                                  }}
-                                  title={`${clip.fileName} · ${seg.startSec.toFixed(1)}s–${seg.endSec.toFixed(1)}s (${segDur.toFixed(1)}s)`}
-                                  className={`absolute top-0 bottom-0 border-x border-[#262B38] px-1.5 flex items-center text-left transition-colors group ${
-                                    isSelected ? 'overflow-visible' : 'overflow-hidden'
-                                  } ${
-                                    isManualMode
-                                      ? 'cursor-grab active:cursor-grabbing'
-                                      : 'cursor-pointer'
-                                  } ${
-                                    seg.isLoopRepeat
-                                      ? 'bg-[#11141C]/80 opacity-85 border-dashed text-gray-400'
-                                      : isDragOver
-                                        ? 'ring-2 ring-inset ring-amber-400 bg-amber-500/25'
-                                        : isSelected
-                                          ? 'bg-amber-500/20 text-amber-100 ring-1 ring-inset ring-amber-400 z-[22]'
-                                          : clip.locked
-                                            ? 'bg-[#12202B] hover:bg-[#162735] text-cyan-100 ring-1 ring-inset ring-cyan-500/45'
-                                            : isPlayheadInside
-                                              ? 'bg-[#1D2434] text-gray-100'
-                                              : 'bg-[#141821] hover:bg-[#191E2A] text-gray-300'
-                                  }`}
-                                >
-                                  <div className="flex items-center gap-1 overflow-hidden w-full h-full pointer-events-none">
-                                    <span className="text-[9px] font-mono text-gray-500 shrink-0">
-                                      #{seg.clipIndex + 1}
-                                    </span>
-                                    {clip.locked && (
-                                      <Lock
-                                        className="w-2.5 h-2.5 text-cyan-300 shrink-0"
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    {clip.kind === 'image' ? (
-                                      <img
-                                        src={clip.url}
-                                        alt=""
-                                        referrerPolicy="no-referrer"
-                                        className="w-6 h-6 rounded-xs object-cover shrink-0"
-                                      />
-                                    ) : clip.kind === 'generator' ? (
-                                      <Orbit
-                                        className="w-3.5 h-3.5 text-amber-400 shrink-0"
-                                        aria-hidden="true"
-                                      />
-                                    ) : null}
-                                    <span className="text-[10px] font-medium truncate">
-                                      {clip.fileName}
-                                    </span>
-                                    {seg.isLoopRepeat && (
-                                      <span className="px-1 py-0.2 rounded bg-[#0B0D11]/90 border border-[#262B38] text-[8px] font-mono text-amber-300/90 shrink-0">
-                                        {t.loopRepeatBadge}
-                                      </span>
-                                    )}
-                                    {clip.overlayEffect && (
-                                      <span
-                                        title={`${t.clipOverlayTitle}: ${clip.overlayEffect.effect}`}
-                                        className="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-500/50 text-[8px] font-mono text-cyan-200 shrink-0"
-                                      >
-                                        FX
-                                      </span>
-                                    )}
-                                    {clip.kind === 'video' && !clip.clipAudioMuted && (
-                                      <Volume2 className="w-2.5 h-2.5 text-amber-300 shrink-0" />
-                                    )}
-                                    <span className="ml-auto mr-1.5 px-1 py-0.5 rounded bg-[#0B0D11]/80 border border-[#262B38] text-[9px] font-mono tabular-nums text-amber-300 shrink-0">
-                                      {segDur.toFixed(1)}s
-                                    </span>
-                                  </div>
-
-                                  {/* Live Edge Trim / Move Readout */}
-                                  {activeHud && (
-                                    <span className="absolute bottom-0.5 left-1/2 -translate-x-1/2 z-30 px-1.5 py-0 rounded bg-[#0B0D11]/95 border border-amber-400/80 text-[8.5px] font-mono tabular-nums text-amber-200 shadow pointer-events-none whitespace-nowrap">
-                                      {activeHud.mode === 'left'
-                                        ? `In ${activeHud.startSec.toFixed(1)}s · ${activeHud.durSec.toFixed(1)}s`
-                                        : activeHud.mode === 'right'
-                                          ? `Out ${activeHud.endSec.toFixed(1)}s · ${activeHud.durSec.toFixed(1)}s`
-                                          : `${activeHud.startSec.toFixed(1)}–${activeHud.endSec.toFixed(1)}s`}
-                                    </span>
-                                  )}
-
-                                  {/* Left-Edge Trim Handle */}
-                                  {isManualMode && !seg.isLoopRepeat && (
-                                    <div
-                                      onPointerDown={(e) => {
-                                        e.stopPropagation();
-                                        clipResizeRef.current = {
-                                          clipId: clip.id,
-                                          mode: 'left',
-                                          kind: clip.kind,
-                                          segStartSec: seg.startSec,
-                                          origSourceStartSec: clip.sourceStartSec || 0,
-                                          playbackRate: clip.playbackRate || 1,
-                                          startX: e.clientX,
-                                          startDur: segDur,
-                                          prevLimitSec,
-                                          nextLimitSec,
-                                          trackScaleSec: clipDuration,
-                                          hasMoved: true,
-                                        };
-                                        e.currentTarget.setPointerCapture(e.pointerId);
-                                        onSelectClip(clip.id);
-                                      }}
-                                      onPointerMove={(e) => {
-                                        const drag = clipResizeRef.current;
-                                        if (!drag || drag.clipId !== clip.id || drag.mode !== 'left')
-                                          return;
-                                        if ((e.buttons & 1) === 0) return;
-                                        const seqW =
-                                          seqInnerRef.current?.getBoundingClientRect().width || 600;
-                                        const deltaSec =
-                                          ((e.clientX - drag.startX) / seqW) * drag.trackScaleSec;
-                                        const fixedEnd = drag.segStartSec + drag.startDur;
-                                        const minBound =
-                                          config.timelineStretchMode === 'overlap'
-                                            ? 0
-                                            : drag.prevLimitSec;
-                                        let nextStart = Math.max(
-                                          minBound,
-                                          Math.min(fixedEnd - 0.5, drag.segStartSec + deltaSec)
-                                        );
-                                        if (config.snapToBeats && beatGridPoints.length > 0) {
-                                          const snapThresh = Math.min(
-                                            0.16,
-                                            Math.max(0.05, (8 / seqW) * drag.trackScaleSec)
-                                          );
-                                          const snapPool = [
-                                            0,
-                                            ...beatGridPoints,
-                                            ...beatCutTimestamps,
-                                            drag.prevLimitSec,
-                                          ];
-                                          const snapped = snapTimeToBeat(
-                                            nextStart,
-                                            snapPool,
-                                            snapThresh
-                                          );
-                                          nextStart = Math.max(
-                                            minBound,
-                                            Math.min(fixedEnd - 0.5, snapped)
-                                          );
-                                        }
-                                        const roundedStart = Number(nextStart.toFixed(2));
-                                        const nextDur = Number(
-                                          Math.max(0.5, fixedEnd - roundedStart).toFixed(2)
-                                        );
-                                        const nextSourceStart =
-                                          drag.kind === 'video'
-                                            ? Math.max(
-                                                0,
-                                                Number(
-                                                  (
-                                                    drag.origSourceStartSec +
-                                                    (roundedStart - drag.segStartSec) *
-                                                      drag.playbackRate
-                                                  ).toFixed(2)
-                                                )
-                                              )
-                                            : undefined;
-                                        setClipDragHud({
-                                          clipId: clip.id,
-                                          mode: 'left',
-                                          startSec: roundedStart,
-                                          endSec: fixedEnd,
-                                          durSec: nextDur,
-                                        });
-                                        if (onTrimClipLeftEdge) {
-                                          onTrimClipLeftEdge(
-                                            clip.id,
-                                            roundedStart,
-                                            nextDur,
-                                            nextSourceStart
-                                          );
-                                        } else {
-                                          onUpdateClip(clip.id, {
-                                            startSec: roundedStart,
-                                            durationSec: nextDur,
-                                            ...(nextSourceStart !== undefined
-                                              ? { sourceStartSec: nextSourceStart }
-                                              : {}),
-                                          });
-                                        }
-                                      }}
-                                      onPointerUp={(e) => {
-                                        e.stopPropagation();
-                                        clipResizeRef.current = null;
-                                        setClipDragHud(null);
-                                      }}
-                                      onPointerCancel={() => {
-                                        clipResizeRef.current = null;
-                                        setClipDragHud(null);
-                                      }}
-                                      onClick={(e) => e.stopPropagation()}
-                                      title={t.trimStartHandleAria}
-                                      className={`group/trim-l absolute top-0 bottom-0 cursor-ew-resize flex items-center justify-start hover:bg-amber-400/35 transition-colors ${
-                                        isSelected
-                                          ? '-left-1 w-3 z-30 pl-1'
-                                          : 'left-0 w-2 min-w-[5px] z-20 pl-0.5'
-                                      }`}
-                                    >
-                                      <span
-                                        className={`w-0.5 h-5 rounded-full transition-all ${
-                                          isSelected
-                                            ? 'bg-amber-300/95 group-hover/trim-l:w-1 group-hover/trim-l:bg-amber-200 group-hover/trim-l:shadow-[0_0_6px_rgba(245,158,11,0.9)]'
-                                            : 'bg-gray-500/45 group-hover:bg-amber-400/80 group-hover/trim-l:w-1 group-hover/trim-l:bg-amber-300'
-                                        }`}
-                                      />
-                                    </div>
-                                  )}
-
-                                  {/* Right-Edge Duration Resize Handle (Push/Shift or Overlap downstream clips) */}
-                                  {!seg.isLoopRepeat && (
-                                    <div
-                                      onPointerDown={(e) => {
-                                        e.stopPropagation();
-                                        clipResizeRef.current = {
-                                          clipId: clip.id,
-                                          mode: 'right',
-                                          kind: clip.kind,
-                                          segStartSec: seg.startSec,
-                                          origSourceStartSec: clip.sourceStartSec || 0,
-                                          playbackRate: clip.playbackRate || 1,
-                                          startX: e.clientX,
-                                          startDur: segDur,
-                                          prevLimitSec,
-                                          nextLimitSec,
-                                          trackScaleSec: clipDuration,
-                                          hasMoved: true,
-                                        };
-                                        e.currentTarget.setPointerCapture(e.pointerId);
-                                        onSelectClip(clip.id);
-                                      }}
-                                      onPointerMove={(e) => {
-                                        const drag = clipResizeRef.current;
-                                        if (!drag || drag.clipId !== clip.id || drag.mode !== 'right')
-                                          return;
-                                        if ((e.buttons & 1) === 0) return;
-                                        const seqW =
-                                          seqInnerRef.current?.getBoundingClientRect().width || 600;
-                                        const deltaSec =
-                                          ((e.clientX - drag.startX) / seqW) * drag.trackScaleSec;
-                                        const maxDur = audio
-                                          ? Math.max(0.5, clipDuration - drag.segStartSec)
-                                          : Math.max(600, drag.trackScaleSec);
-                                        let nextDur = Math.max(
-                                          0.5,
-                                          Math.min(maxDur, drag.startDur + deltaSec)
-                                        );
-                                        if (config.snapToBeats) {
-                                          const snapThresh = Math.min(
-                                            0.16,
-                                            Math.max(0.05, (8 / seqW) * drag.trackScaleSec)
-                                          );
-                                          const proposedEnd = drag.segStartSec + nextDur;
-                                          const manRel = config.manualBeatMarkers
-                                            .map((m) => Number((m - trimBase).toFixed(3)))
-                                            .filter((r) => r >= 0 && r <= clipDuration);
-                                          const snapPool = [
-                                            ...beatGridPoints,
-                                            ...beatCutTimestamps,
-                                            ...manRel,
-                                            clipDuration,
-                                          ];
-                                          const snappedEnd = snapTimeToBeat(
-                                            proposedEnd,
-                                            snapPool,
-                                            snapThresh
-                                          );
-                                          nextDur = Math.max(
-                                            0.5,
-                                            Math.min(maxDur, snappedEnd - drag.segStartSec)
-                                          );
-                                        }
-                                        const roundedDur = Number(nextDur.toFixed(2));
-                                        setClipDragHud({
-                                          clipId: clip.id,
-                                          mode: 'right',
-                                          startSec: drag.segStartSec,
-                                          endSec: drag.segStartSec + roundedDur,
-                                          durSec: roundedDur,
-                                        });
-                                        onUpdateClip(clip.id, {
-                                          durationSec: roundedDur,
-                                        });
-                                      }}
-                                      onPointerUp={(e) => {
-                                        e.stopPropagation();
-                                        clipResizeRef.current = null;
-                                        setClipDragHud(null);
-                                      }}
-                                      onPointerCancel={() => {
-                                        clipResizeRef.current = null;
-                                        setClipDragHud(null);
-                                      }}
-                                      onClick={(e) => e.stopPropagation()}
-                                      title={t.trimEndHandleAria}
-                                      className={`group/trim-r absolute top-0 bottom-0 cursor-ew-resize flex items-center justify-end hover:bg-amber-400/35 transition-colors ${
-                                        isSelected
-                                          ? '-right-1 w-3 z-30 pr-1'
-                                          : 'right-0 w-2 min-w-[5px] z-20 pr-0.5'
-                                      }`}
-                                    >
-                                      <span
-                                        className={`w-0.5 h-5 rounded-full transition-all ${
-                                          isSelected
-                                            ? 'bg-amber-300/95 group-hover/trim-r:w-1 group-hover/trim-r:bg-amber-200 group-hover/trim-r:shadow-[0_0_6px_rgba(245,158,11,0.9)]'
-                                            : 'bg-gray-500/45 group-hover:bg-amber-400/80 group-hover/trim-r:w-1 group-hover/trim-r:bg-amber-300'
-                                        }`}
-                                      />
-                                    </div>
-                                  )}
-                                </div>
-
-                                {/* Boundary Transition Pill positioned cleanly on top seam so trim handles remain accessible */}
-                                {isTouchingNext && mediaItems.length > 1 && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      const isSame = transMenu?.clipId === clip.id;
-                                      closeAllPopovers();
-                                      if (!isSame) {
-                                        setTransMenu({
-                                          clipId: clip.id,
-                                          coords: openAnchoredPopover(e.currentTarget, 224),
-                                        });
-                                      }
-                                    }}
-                                    style={{ left: `${segLeftPct}%` }}
-                                    title={`${t.clipTransitionLabel}: ${clip.transitionOut}`}
-                                    className={`absolute top-0.5 -translate-x-1/2 z-20 px-1 py-0 rounded border text-[7.5px] leading-[13px] font-mono cursor-pointer shadow ${
-                                      transMenu?.clipId === clip.id
-                                        ? 'bg-amber-500 text-zinc-950 border-amber-300 font-bold'
-                                        : 'bg-[#0E1016]/95 border-[#323849] hover:border-amber-400 text-amber-300'
-                                    }`}
-                                  >
-                                    {transitionShortTag(
-                                      config.slideshowMode === 'custom_durations' ||
-                                        config.slideshowMode === 'manual'
-                                        ? clip.transitionOut
-                                        : config.transitionType
-                                    )}
-                                  </button>
-                                )}
-                              </React.Fragment>
-                            );
-                          })
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-[11px] text-gray-500 px-2 truncate pointer-events-none">
-                            {isManualMode ? t.timelineGapHint : t.timelineEmptyHint}
-                          </div>
-                        )}
-                      </div>
+                        heightPx={tr.heightPx}
+                        t={t}
+                        audio={audio}
+                        mediaItems={mediaItems}
+                        config={config}
+                        clipDuration={clipDuration}
+                        trimBase={trimBase}
+                        localTime={localTime}
+                        playheadPct={playheadPct}
+                        timelineZoom={timelineZoom}
+                        seqViewport={seqViewport}
+                        manualGaps={manualGaps}
+                        clipSegments={clipSegments}
+                        visibleClipEntries={visibleClipEntries}
+                        relSnapPoints={relSnapPoints}
+                        beatGridPoints={beatGridPoints}
+                        beatCutTimestamps={beatCutTimestamps}
+                        effectiveSelectedIds={effectiveSelectedIds}
+                        selectedFx={selectedFx}
+                        transMenu={transMenu}
+                        setTransMenu={setTransMenu}
+                        dragIndex={dragIndex}
+                        setDragIndex={setDragIndex}
+                        dragOverIndex={dragOverIndex}
+                        setDragOverIndex={setDragOverIndex}
+                        clipDropPreview={clipDropPreview}
+                        setClipDropPreview={setClipDropPreview}
+                        clipDragHud={clipDragHud}
+                        setClipDragHud={setClipDragHud}
+                        setSelectedLoopSegIdx={setSelectedLoopSegIdx}
+                        seqInnerRef={seqInnerRef}
+                        clipResizeRef={clipResizeRef}
+                        lastDragMovedRef={lastDragMovedRef}
+                        openAnchoredPopover={openAnchoredPopover}
+                        closeAllPopovers={closeAllPopovers}
+                        onSeqScrubPointerDown={handleSeqScrubPointerDown}
+                        jumpToClipStart={jumpToClipStart}
+                        onSelectClip={onSelectClip}
+                        onUpdateClip={onUpdateClip}
+                        onMoveClipPosition={onMoveClipPosition}
+                        onMoveClipGroup={onMoveClipGroup}
+                        onCloseTimelineGap={onCloseTimelineGap}
+                        onTrimClipLeftEdge={onTrimClipLeftEdge}
+                        onDropBinItemToTimeline={onDropBinItemToTimeline}
+                        onDropFilesToTimeline={onDropFilesToTimeline}
+                        onVisualFiles={onVisualFiles}
+                        onReorderClip={onReorderClip}
+                      />
                     );
                   }
 
-                  if (tr.id === 'fx') {
-                    return (
-                      <div
-                        key={tr.id}
-                        style={{ height: `${tr.heightPx}px` }}
-                        className="relative overflow-hidden bg-[#090B10] border-t border-[#1E2330]"
-                      >
-                        {fxOverlays.length === 0 ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onAddFxOverlay(
-                                config.generatorEffect !== 'none'
-                                  ? (config.generatorEffect as Exclude<GeneratorEffectId, 'none'>)
-                                  : 'cosmic_particles',
-                                selectedClip ? 'clip' : 'playhead',
-                                config.generatorEffect !== 'none'
-                              )
-                            }
-                            className="w-full h-full flex items-center justify-center gap-1.5 text-[10px] text-cyan-300/75 hover:text-cyan-200 hover:bg-cyan-500/8 transition-colors cursor-pointer"
-                          >
-                            <Orbit className="w-3 h-3" aria-hidden="true" />
-                            <span>{t.timelineAddFxEmptyHint}</span>
-                          </button>
-                        ) : (
-                          fxOverlays.map((fx, fxIdx) => {
-                            const leftPct = Math.max(
-                              0,
-                              Math.min(99, (fx.startSec / clipDuration) * 100)
-                            );
-                            const widthPct = Math.max(
-                              2,
-                              Math.min(100 - leftPct, (fx.durationSec / clipDuration) * 100)
-                            );
-                            const laneIdx = packedFx.laneByIndex[fxIdx] ?? 0;
-                            const isSel = selectedFx?.id === fx.id;
-
-                            return (
-                              <div
-                                key={fx.id}
-                                onPointerDown={(e) => {
-                                  e.stopPropagation();
-                                  onSelectFx(fx.id);
-                                  fxDragRef.current = {
-                                    fxId: fx.id,
-                                    mode: 'move',
-                                    startX: e.clientX,
-                                    origStart: fx.startSec,
-                                    origDur: fx.durationSec,
-                                    trackScaleSec: clipDuration,
-                                  };
-                                  e.currentTarget.setPointerCapture(e.pointerId);
-                                }}
-                                onPointerMove={(e) => {
-                                  if (!fxDragRef.current || fxDragRef.current.fxId !== fx.id)
-                                    return;
-                                  if ((e.buttons & 1) === 0) return;
-                                  const seqW =
-                                    seqInnerRef.current?.getBoundingClientRect().width || 600;
-                                  const deltaSec =
-                                    ((e.clientX - fxDragRef.current.startX) / seqW) *
-                                    fxDragRef.current.trackScaleSec;
-                                  const mode = fxDragRef.current.mode;
-
-                                  if (mode === 'move') {
-                                    let nextStart = Math.max(
-                                      0,
-                                      Math.min(
-                                        clipDuration - fxDragRef.current.origDur,
-                                        fxDragRef.current.origStart + deltaSec
-                                      )
-                                    );
-                                    if (config.snapToBeats && relSnapPoints.length > 0) {
-                                      nextStart = snapTimeToBeat(nextStart, relSnapPoints, 0.22);
-                                      nextStart = Math.max(
-                                        0,
-                                        Math.min(clipDuration - fxDragRef.current.origDur, nextStart)
-                                      );
-                                    }
-                                    onUpdateFxOverlay(fx.id, {
-                                      startSec: Number(nextStart.toFixed(2)),
-                                    });
-                                  } else if (mode === 'left') {
-                                    const fixedEnd =
-                                      fxDragRef.current.origStart + fxDragRef.current.origDur;
-                                    let nextStart = Math.max(
-                                      0,
-                                      Math.min(fixedEnd - 0.4, fxDragRef.current.origStart + deltaSec)
-                                    );
-                                    if (config.snapToBeats && relSnapPoints.length > 0) {
-                                      nextStart = Math.min(
-                                        fixedEnd - 0.4,
-                                        snapTimeToBeat(nextStart, relSnapPoints, 0.22)
-                                      );
-                                    }
-                                    onUpdateFxOverlay(fx.id, {
-                                      startSec: Number(nextStart.toFixed(2)),
-                                      durationSec: Number((fixedEnd - nextStart).toFixed(2)),
-                                    });
-                                  } else if (mode === 'right') {
-                                    let nextDur = Math.max(
-                                      0.4,
-                                      Math.min(
-                                        clipDuration - fxDragRef.current.origStart,
-                                        fxDragRef.current.origDur + deltaSec
-                                      )
-                                    );
-                                    if (config.snapToBeats && relSnapPoints.length > 0) {
-                                      const proposedEnd = fxDragRef.current.origStart + nextDur;
-                                      const snappedEnd = snapTimeToBeat(
-                                        proposedEnd,
-                                        relSnapPoints,
-                                        0.22
-                                      );
-                                      nextDur = Math.max(
-                                        0.4,
-                                        Math.min(
-                                          clipDuration - fxDragRef.current.origStart,
-                                          snappedEnd - fxDragRef.current.origStart
-                                        )
-                                      );
-                                    }
-                                    onUpdateFxOverlay(fx.id, {
-                                      durationSec: Number(nextDur.toFixed(2)),
-                                    });
-                                  }
-                                }}
-                                onPointerUp={(e) => {
-                                  e.stopPropagation();
-                                  fxDragRef.current = null;
-                                }}
-                                onPointerCancel={() => {
-                                  fxDragRef.current = null;
-                                }}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  onInspectFx(fx.id);
-                                  onSeekAbsolute(trimBase + fx.startSec);
-                                }}
-                                style={{
-                                  left: `${leftPct}%`,
-                                  width: `${widthPct}%`,
-                                  top: `${2 + laneIdx * 24}px`,
-                                  height: '20px',
-                                }}
-                                title={`${fx.name} · ${fx.startSec.toFixed(1)}s → ${(
-                                  fx.startSec + fx.durationSec
-                                ).toFixed(1)}s`}
-                                className={`absolute rounded-xs border px-1.5 flex items-center gap-1 overflow-hidden cursor-grab active:cursor-grabbing transition-colors ${
-                                  isSel
-                                    ? 'border-cyan-300 bg-cyan-500/25 text-cyan-50 ring-1 ring-cyan-300/60 z-10'
-                                    : 'border-cyan-500/45 bg-cyan-500/12 hover:bg-cyan-500/18 text-cyan-200'
-                                }`}
-                              >
-                                <Orbit
-                                  className="w-2.5 h-2.5 text-cyan-300 shrink-0 pointer-events-none"
-                                  aria-hidden="true"
-                                />
-                                <span className="text-[9.5px] font-medium truncate pointer-events-none">
-                                  {fx.name}
-                                </span>
-                                <span className="ml-auto mr-1 text-[8.5px] font-mono tabular-nums text-cyan-200/80 shrink-0 pointer-events-none">
-                                  {fx.durationSec.toFixed(1)}s
-                                </span>
-
-                                {/* Left Edge Trim Handle */}
-                                <div
-                                  onPointerDown={(e) => {
-                                    e.stopPropagation();
-                                    onSelectFx(fx.id);
-                                    fxDragRef.current = {
-                                      fxId: fx.id,
-                                      mode: 'left',
-                                      startX: e.clientX,
-                                      origStart: fx.startSec,
-                                      origDur: fx.durationSec,
-                                      trackScaleSec: clipDuration,
-                                    };
-                                    e.currentTarget.setPointerCapture(e.pointerId);
-                                  }}
-                                  className="absolute top-0 left-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-cyan-300/80"
-                                />
-
-                                {/* Right Edge Resize Handle */}
-                                <div
-                                  onPointerDown={(e) => {
-                                    e.stopPropagation();
-                                    onSelectFx(fx.id);
-                                    fxDragRef.current = {
-                                      fxId: fx.id,
-                                      mode: 'right',
-                                      startX: e.clientX,
-                                      origStart: fx.startSec,
-                                      origDur: fx.durationSec,
-                                      trackScaleSec: clipDuration,
-                                    };
-                                    e.currentTarget.setPointerCapture(e.pointerId);
-                                  }}
-                                  className="absolute top-0 right-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-cyan-300/80"
-                                />
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-                    );
-                  }
-
-                  if (tr.id === 'overlays') {
-                    return (
-                      <div
-                        key={tr.id}
-                        style={{ height: `${tr.heightPx}px` }}
-                        className="relative overflow-hidden bg-[#090C11] border-t border-[#1E2330]"
-                      >
-                        {overlaySpans.map((item, ovIdx) => {
-                          const { ov, startSec, durationSec } = item;
-                          const leftPct = Math.max(0, Math.min(99, (startSec / clipDuration) * 100));
-                          const widthPct = Math.max(
-                            2,
-                            Math.min(100 - leftPct, (durationSec / clipDuration) * 100)
-                          );
-                          const laneIdx = packedOverlays.laneByIndex[ovIdx] ?? 0;
-                          return (
-                            <div
-                              key={ov.id}
-                              onPointerDown={(e) => {
-                                e.stopPropagation();
-                                if (!onUpdateOverlay) return;
-                                ovDragRef.current = {
-                                  ovId: ov.id,
-                                  mode: 'move',
-                                  startX: e.clientX,
-                                  origStart: startSec,
-                                  origDur: durationSec,
-                                  trackScaleSec: clipDuration,
-                                };
-                                e.currentTarget.setPointerCapture(e.pointerId);
-                              }}
-                              onPointerMove={(e) => {
-                                if (!onUpdateOverlay || !ovDragRef.current || ovDragRef.current.ovId !== ov.id)
-                                  return;
-                                if ((e.buttons & 1) === 0) return;
-                                const seqW = seqInnerRef.current?.getBoundingClientRect().width || 600;
-                                const deltaSec =
-                                  ((e.clientX - ovDragRef.current.startX) / seqW) *
-                                  ovDragRef.current.trackScaleSec;
-                                if (ovDragRef.current.mode === 'move') {
-                                  let nextStart = Math.max(
-                                    0,
-                                    Math.min(
-                                      clipDuration - ovDragRef.current.origDur,
-                                      ovDragRef.current.origStart + deltaSec
-                                    )
-                                  );
-                                  if (config.snapToBeats && relSnapPoints.length > 0) {
-                                    nextStart = Math.max(
-                                      0,
-                                      Math.min(
-                                        clipDuration - ovDragRef.current.origDur,
-                                        snapTimeToBeat(nextStart, relSnapPoints, 0.22)
-                                      )
-                                    );
-                                  }
-                                  onUpdateOverlay(ov.id, {
-                                    startSec: Number(nextStart.toFixed(2)),
-                                  });
-                                } else if (ovDragRef.current.mode === 'left') {
-                                  const fixedEnd =
-                                    ovDragRef.current.origStart + ovDragRef.current.origDur;
-                                  let nextStart = Math.max(
-                                    0,
-                                    Math.min(fixedEnd - 0.4, ovDragRef.current.origStart + deltaSec)
-                                  );
-                                  if (config.snapToBeats && relSnapPoints.length > 0) {
-                                    nextStart = Math.min(
-                                      fixedEnd - 0.4,
-                                      snapTimeToBeat(nextStart, relSnapPoints, 0.22)
-                                    );
-                                  }
-                                  onUpdateOverlay(ov.id, {
-                                    startSec: Number(nextStart.toFixed(2)),
-                                    durationSec: Number((fixedEnd - nextStart).toFixed(2)),
-                                  });
-                                } else {
-                                  let nextDur = Math.max(
-                                    0.4,
-                                    Math.min(
-                                      clipDuration - ovDragRef.current.origStart,
-                                      ovDragRef.current.origDur + deltaSec
-                                    )
-                                  );
-                                  if (config.snapToBeats && relSnapPoints.length > 0) {
-                                    const proposedEnd = ovDragRef.current.origStart + nextDur;
-                                    const snappedEnd = snapTimeToBeat(
-                                      proposedEnd,
-                                      relSnapPoints,
-                                      0.22
-                                    );
-                                    nextDur = Math.max(
-                                      0.4,
-                                      Math.min(
-                                        clipDuration - ovDragRef.current.origStart,
-                                        snappedEnd - ovDragRef.current.origStart
-                                      )
-                                    );
-                                  }
-                                  onUpdateOverlay(ov.id, {
-                                    durationSec: Number(nextDur.toFixed(2)),
-                                  });
-                                }
-                              }}
-                              onPointerUp={(e) => {
-                                e.stopPropagation();
-                                ovDragRef.current = null;
-                              }}
-                              onPointerCancel={() => {
-                                ovDragRef.current = null;
-                              }}
-                              onClick={() => onSeekAbsolute(trimBase + startSec)}
-                              style={{
-                                left: `${leftPct}%`,
-                                width: `${widthPct}%`,
-                                top: `${2 + laneIdx * 22}px`,
-                                height: '18px',
-                              }}
-                              title={`${ov.text || ov.label} · ${startSec.toFixed(1)}s`}
-                              className="group absolute rounded-xs border border-emerald-500/45 bg-emerald-500/15 hover:bg-emerald-500/25 px-1.5 flex items-center gap-1 overflow-hidden cursor-grab active:cursor-grabbing text-emerald-200"
-                            >
-                              <div
-                                onPointerDown={(e) => {
-                                  e.stopPropagation();
-                                  if (!onUpdateOverlay) return;
-                                  ovDragRef.current = {
-                                    ovId: ov.id,
-                                    mode: 'left',
-                                    startX: e.clientX,
-                                    origStart: startSec,
-                                    origDur: durationSec,
-                                    trackScaleSec: clipDuration,
-                                  };
-                                  e.currentTarget.setPointerCapture(e.pointerId);
-                                }}
-                                className="absolute top-0 left-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-emerald-300/80"
-                              />
-                              <span className="text-[9px] font-medium truncate pointer-events-none">
-                                {ov.text || ov.label}
-                              </span>
-                              <div
-                                onPointerDown={(e) => {
-                                  e.stopPropagation();
-                                  if (!onUpdateOverlay) return;
-                                  ovDragRef.current = {
-                                    ovId: ov.id,
-                                    mode: 'right',
-                                    startX: e.clientX,
-                                    origStart: startSec,
-                                    origDur: durationSec,
-                                    trackScaleSec: clipDuration,
-                                  };
-                                  e.currentTarget.setPointerCapture(e.pointerId);
-                                }}
-                                className="absolute top-0 right-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-emerald-300/80"
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  }
-
-                  if (tr.id === 'audio') {
-                    return (
-                      <div
-                        key={tr.id}
-                        style={{ height: `${tr.heightPx}px` }}
-                        onPointerDown={handleSeqScrubPointerDown}
-                        onPointerMove={handleSeqScrubPointerMove}
-                        onDoubleClick={(e) => {
-                          if (!seqInnerRef.current) return;
-                          const rect = seqInnerRef.current.getBoundingClientRect();
-                          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                          onToggleBeatMarkerAt(trimBase + ratio * clipDuration);
-                        }}
-                        title={t.audioTrackDoubleClickHint}
-                        className="relative overflow-hidden bg-[#0B0D11] border-t border-[#1E2330] cursor-ew-resize"
-                      >
-                        {audio && config.fadeOutSec > 0.1 && (
-                          <div
-                            className="absolute top-0 bottom-0 right-0 bg-gradient-to-r from-transparent to-black/75 pointer-events-none"
-                            style={{
-                              width: `${Math.min(100, (config.fadeOutSec / clipDuration) * 100)}%`,
-                            }}
-                          />
-                        )}
-
-                        <canvas
-                          ref={seqAudioCanvasRef}
-                          className="absolute inset-0 w-full h-full pointer-events-none"
-                        />
-
-                        {songStructure &&
-                          songStructure.segments.length > 0 &&
-                          songStructure.segments.map((seg, sIdx) => {
-                            const leftPct = Math.max(0, Math.min(100, (seg.startSec / clipDuration) * 100));
-                            const endPct = Math.max(leftPct, Math.min(100, (seg.endSec / clipDuration) * 100));
-                            const wPct = Math.max(0.25, endPct - leftPct);
-                            const colorCls =
-                              seg.type === 'drop'
-                                ? 'bg-rose-500/75'
-                                : seg.type === 'buildup'
-                                  ? 'bg-amber-400/75'
-                                  : seg.type === 'beatless'
-                                    ? 'bg-indigo-400/70'
-                                    : seg.type === 'intro'
-                                      ? 'bg-sky-400/70'
-                                      : seg.type === 'outro'
-                                        ? 'bg-slate-400/65'
-                                        : 'bg-emerald-500/65';
-                            return (
-                              <div
-                                key={`seg-${sIdx}-${seg.type}`}
-                                className={`absolute top-0 h-[3px] pointer-events-none ${colorCls}`}
-                                style={{ left: `${leftPct}%`, width: `${wPct}%` }}
-                              />
-                            );
-                          })}
-
-                        {beatGridPoints.map((b, idx) => {
-                          if (b <= 0.02 || b >= clipDuration) return null;
-                          const isDownbeat = (((idx - beatDownbeatOffset) % 4) + 4) % 4 === 0;
-                          const strengthVal = songStructure?.beatStrength?.[idx + 1] ?? 0;
-                          const vocalVal = songStructure?.vocalMelodyFlux?.[idx + 1] ?? 0;
-                          const isStrongAccent = strengthVal >= 0.74 || vocalVal >= 0.74;
-                          return (
-                            <div
-                              key={`grid-${idx}-${b}`}
-                              className={`absolute pointer-events-none ${
-                                isDownbeat
-                                  ? 'top-0 bottom-0 w-px bg-cyan-400/50'
-                                  : isStrongAccent
-                                    ? 'bottom-0 h-3.5 w-px bg-rose-400/65'
-                                    : 'bottom-0 h-2 w-px bg-gray-400/35'
-                              }`}
-                              style={{ left: `${(b / clipDuration) * 100}%` }}
-                            />
-                          );
-                        })}
-
-                        {beatCutTimestamps
-                          .filter((b) => b > 0.05 && b < clipDuration)
-                          .map((b, idx) => (
-                            <div
-                              key={`auto-${idx}-${b}`}
-                              className="absolute top-0 h-2 w-px bg-amber-400/75 pointer-events-none"
-                              style={{ left: `${(b / clipDuration) * 100}%` }}
-                            />
-                          ))}
-
-                        {config.manualBeatMarkers
-                          .filter((m) => m >= trimBase && m <= trimBase + clipDuration)
-                          .map((markerSec, idx) => (
-                            <button
-                              key={`man-${markerSec}-${idx}`}
-                              type="button"
-                              onPointerDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onToggleBeatMarkerAt(markerSec);
-                              }}
-                              title={`${markerSec.toFixed(2)}s`}
-                              className="absolute top-0 bottom-0 w-px bg-cyan-400/90 cursor-pointer group z-10"
-                              style={{
-                                left: `${((markerSec - trimBase) / clipDuration) * 100}%`,
-                              }}
-                            >
-                              <div className="w-2 h-2 -ml-[3px] bg-cyan-300 group-hover:bg-rose-400 rotate-45 transition-colors" />
-                            </button>
-                          ))}
-                      </div>
-                    );
-                  }
-
-                  // Subtitles lane
                   return (
-                    <div
+                    <TimelineSecondaryTracks
                       key={tr.id}
-                      style={{ height: `${tr.heightPx}px` }}
-                      className="relative overflow-hidden bg-[#0A0C10] border-t border-[#1E2330]"
-                    >
-                      {config.subtitles.map((cue) => {
-                        const relStart = cue.startSec - trimBase;
-                        const relEnd = cue.endSec - trimBase;
-                        if (relEnd <= 0 || relStart >= clipDuration) return null;
-                        const clampedStart = Math.max(0, relStart);
-                        const clampedEnd = Math.min(clipDuration, relEnd);
-                        const leftPct = (clampedStart / clipDuration) * 100;
-                        const widthPct = Math.max(
-                          1.5,
-                          ((clampedEnd - clampedStart) / clipDuration) * 100
-                        );
-                        return (
-                          <button
-                            key={cue.id}
-                            type="button"
-                            onClick={() => onSeekAbsolute(cue.startSec)}
-                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                            title={cue.text}
-                            className="absolute top-0.5 bottom-0.5 rounded-xs border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/30 px-1 text-[9px] text-amber-200 truncate text-left cursor-pointer"
-                          >
-                            {cue.text}
-                          </button>
-                        );
-                      })}
-                    </div>
+                      trackId={tr.id}
+                      heightPx={tr.heightPx}
+                      t={t}
+                      config={config}
+                      audio={audio}
+                      clipDuration={clipDuration}
+                      trimBase={trimBase}
+                      fxOverlays={fxOverlays}
+                      packedFx={packedFx}
+                      selectedClip={selectedClip}
+                      selectedFx={selectedFx}
+                      overlaySpans={overlaySpans}
+                      packedOverlays={packedOverlays}
+                      relSnapPoints={relSnapPoints}
+                      songStructure={songStructure}
+                      beatGridPoints={beatGridPoints}
+                      beatDownbeatOffset={beatDownbeatOffset}
+                      beatCutTimestamps={beatCutTimestamps}
+                      seqInnerRef={seqInnerRef}
+                      seqAudioCanvasRef={seqAudioCanvasRef}
+                      fxDragRef={fxDragRef}
+                      ovDragRef={ovDragRef}
+                      onAddFxOverlay={onAddFxOverlay}
+                      onSelectFx={onSelectFx}
+                      onInspectFx={onInspectFx}
+                      onUpdateFxOverlay={onUpdateFxOverlay}
+                      onUpdateOverlay={onUpdateOverlay}
+                      onSeekAbsolute={onSeekAbsolute}
+                      onToggleBeatMarkerAt={onToggleBeatMarkerAt}
+                      onRegenerateSection={onRegenerateSection}
+                      onSeqScrubPointerDown={handleSeqScrubPointerDown}
+                      onSeqScrubPointerMove={handleSeqScrubPointerMove}
+                    />
                   );
                 })}
 
@@ -3170,482 +1586,55 @@ export function TimelineDock({
         </div>
       )}
 
-      {/* Portal: + Generator Menu */}
-      {genMenuOpen &&
-        genCoords &&
-        createPortal(
-          <div
-            ref={genPortalRef}
-            style={{ left: `${genCoords.left}px`, bottom: `${genCoords.bottom}px` }}
-            className="fixed z-50 w-80 rounded-lg border border-[#323849] bg-[#141822] shadow-2xl p-2.5 space-y-2"
-          >
-            <div className="grid grid-cols-3 gap-1 rounded-md bg-[#0B0D11] p-0.5 border border-[#262B38]">
-              <button
-                type="button"
-                onClick={() => setGenTarget('fx_track')}
-                className={`px-1.5 py-1 rounded text-[10px] font-medium cursor-pointer truncate ${
-                  genTarget === 'fx_track'
-                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40'
-                    : 'text-gray-400 hover:text-gray-200'
-                }`}
-              >
-                {t.genTargetFxTrack}
-              </button>
-              <button
-                type="button"
-                disabled={!selectedClip}
-                onClick={() => setGenTarget('clip_overlay')}
-                className={`px-1.5 py-1 rounded text-[10px] font-medium cursor-pointer truncate disabled:opacity-35 ${
-                  genTarget === 'clip_overlay'
-                    ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
-                    : 'text-gray-400 hover:text-gray-200'
-                }`}
-              >
-                {t.genTargetClipOverlay}
-              </button>
-              <button
-                type="button"
-                onClick={() => setGenTarget('clip_scene')}
-                className={`px-1.5 py-1 rounded text-[10px] font-medium cursor-pointer truncate ${
-                  genTarget === 'clip_scene'
-                    ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
-                    : 'text-gray-400 hover:text-gray-200'
-                }`}
-              >
-                {t.genTargetClipScene}
-              </button>
-            </div>
-
-            {config.generatorEffect !== 'none' && (
-              <button
-                type="button"
-                onClick={() =>
-                  handlePickGenerator(
-                    config.generatorEffect as Exclude<GeneratorEffectId, 'none'>,
-                    true
-                  )
-                }
-                className="w-full text-left px-2.5 py-1.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] font-semibold text-amber-300 cursor-pointer truncate"
-              >
-                + {t.timelineAddCurrentGen}
-              </button>
-            )}
-
-            <div className="grid grid-cols-2 gap-1 max-h-60 overflow-y-auto pr-0.5">
-              {GENERATOR_EFFECTS.filter((g) => g.id !== 'none').map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  onClick={() =>
-                    handlePickGenerator(g.id as Exclude<GeneratorEffectId, 'none'>)
-                  }
-                  className="text-left px-2 py-1.5 rounded border border-[#262B38] bg-[#0E1016] hover:border-cyan-500/50 hover:bg-[#191E2A] text-[11px] text-gray-200 cursor-pointer truncate"
-                >
-                  {lang === 'ru' ? g.nameRu : g.nameEn}
-                </button>
-              ))}
-            </div>
-          </div>,
-          document.body
-        )}
-
-      {/* Portal: Auto Beat-Sync Popover */}
-      {beatSyncOpen &&
-        beatSyncCoords &&
-        createPortal(
-          <div
-            ref={beatSyncPortalRef}
-            style={{ left: `${beatSyncCoords.left}px`, bottom: `${beatSyncCoords.bottom}px` }}
-            className="fixed z-50 w-64 rounded-lg border border-[#323849] bg-[#141822] shadow-2xl p-2.5 space-y-2"
-          >
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-amber-300">{t.beatSyncTitle}</span>
-              {trackBpm > 0 && (
-                <span className="font-mono text-[10px] text-gray-300">
-                  {trackBpm} {t.detectedBpmLabel}
-                </span>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 gap-1">
-              {(
-                [
-                  { id: 'fit_track', label: t.beatSyncFitTrack },
-                  { id: 'beats_1', label: t.beatSync1Beat },
-                  { id: 'beats_2', label: t.beatSync2Beats },
-                  { id: 'beats_4', label: t.beatSync4Beats },
-                  { id: 'beats_8', label: t.beatSync8Beats },
-                ] as { id: BeatSyncMode; label: string }[]
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  disabled={mediaItems.length === 0}
-                  onClick={() => {
-                    onAutoBeatSyncClips(m.id, beatSyncMotion);
-                    setBeatSyncOpen(false);
-                  }}
-                  className="w-full text-left px-2.5 py-1.5 rounded border border-[#262B38] bg-[#0E1016] hover:border-amber-500/60 hover:bg-amber-500/10 disabled:opacity-35 text-[11px] font-medium text-gray-200 cursor-pointer"
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-            <p className="px-1 text-[9px] leading-tight text-gray-500">
-              {t.beatSyncOverflowHint}
-            </p>
-
-            {onUpdateConfig && (
-              <div className="space-y-1.5 pt-1 border-t border-[#262B38]">
-                <span className="text-[10px] text-gray-400 block">
-                  {t.syncAnalysisModeLabel}
-                </span>
-                <div className="grid grid-cols-2 gap-1">
-                  {(
-                    [
-                      { id: 'energy_arrangement', label: t.syncModeEnergyArrangement },
-                      { id: 'grid_only', label: t.syncModeGridOnly },
-                    ] as { id: SyncAnalysisMode; label: string }[]
-                  ).map((sm) => {
-                    const active = (config.syncAnalysisMode ?? 'energy_arrangement') === sm.id;
-                    return (
-                      <button
-                        key={sm.id}
-                        type="button"
-                        onClick={() => onUpdateConfig({ syncAnalysisMode: sm.id })}
-                        className={`px-1.5 py-1 rounded border text-[9.5px] font-medium cursor-pointer truncate ${
-                          active
-                            ? 'border-cyan-400/80 bg-cyan-500/15 text-cyan-200'
-                            : 'border-[#262B38] bg-[#0E1016] text-gray-400 hover:border-gray-500'
-                        }`}
-                      >
-                        {sm.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <p className="px-1 text-[9px] leading-tight text-gray-500">
-                  {(config.syncAnalysisMode ?? 'energy_arrangement') === 'energy_arrangement'
-                    ? t.syncModeEnergyHint
-                    : t.syncModeGridHint}
-                </p>
-                {(config.syncAnalysisMode ?? 'energy_arrangement') === 'energy_arrangement' && (
-                  <label className="block space-y-0.5">
-                    <div className="flex justify-between text-[9.5px] text-gray-400">
-                      <span>{t.arrangementDynamicsLabel}</span>
-                      <span className="font-mono text-gray-200">
-                        {Math.round((config.arrangementDynamics ?? 0.7) * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={config.arrangementDynamics ?? 0.7}
-                      onChange={(e) =>
-                        onUpdateConfig({ arrangementDynamics: Number(e.target.value) })
-                      }
-                      className="w-full studio-slider"
-                    />
-                  </label>
-                )}
-              </div>
-            )}
-
-            <label className="flex items-center justify-between text-[11px] text-gray-300 pt-1 border-t border-[#262B38] cursor-pointer">
-              <span>{t.beatSyncAutoMotion}</span>
-              <input
-                type="checkbox"
-                checked={beatSyncMotion}
-                onChange={(e) => setBeatSyncMotion(e.target.checked)}
-                className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer"
-              />
-            </label>
-
-            {onToggleMetronome && (
-              <button
-                type="button"
-                onClick={onToggleMetronome}
-                title={t.beatCalibMetronomeHint}
-                className={`w-full py-1 px-2.5 rounded border text-[11px] font-medium flex items-center justify-between cursor-pointer ${
-                  beatMetronomeEnabled
-                    ? 'border-amber-400/80 bg-amber-500/18 text-amber-200'
-                    : 'border-[#262B38] bg-[#0E1016] hover:border-gray-500 text-gray-300'
-                }`}
-              >
-                <span className="flex items-center gap-1.5">
-                  <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{t.beatCalibMetronomeBtn}</span>
-                </span>
-                <span className="font-mono text-[10px]">
-                  {beatMetronomeEnabled ? 'ON' : 'OFF'}
-                </span>
-              </button>
-            )}
-
-            {fxOverlays.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  onSnapFxOverlaysToBeats();
-                  setBeatSyncOpen(false);
-                }}
-                className="w-full py-1.5 px-2.5 rounded border border-cyan-500/50 bg-cyan-500/12 hover:bg-cyan-500/20 text-[11px] font-medium text-cyan-200 cursor-pointer"
-              >
-                {t.fxSnapToBeatsBtn}
-              </button>
-            )}
-          </div>,
-          document.body
-        )}
-
-      {/* Portal: Transition Picker Popover */}
-      {transMenu &&
-        transMenuClip &&
-        createPortal(
-          <div
-            ref={transPortalRef}
-            style={{ left: `${transMenu.coords.left}px`, bottom: `${transMenu.coords.bottom}px` }}
-            className="fixed z-50 w-56 rounded-lg border border-[#323849] bg-[#141822] shadow-2xl p-2 space-y-2"
-          >
-            <div className="flex items-center justify-between text-[10px] text-gray-400">
-              <span className="font-semibold text-gray-200">{t.clipTransitionLabel}</span>
-              <span className="font-mono text-amber-300">
-                {transMenuClip.transitionDurationSec.toFixed(2)}s
-              </span>
-            </div>
-            <div className="grid grid-cols-2 gap-1">
-              {transitionOptions.map((opt) => {
-                const active =
-                  (config.slideshowMode === 'custom_durations' || config.slideshowMode === 'manual'
-                    ? transMenuClip.transitionOut
-                    : config.transitionType) === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      onSetClipTransition(transMenuClip.id, opt.id, false);
-                    }}
-                    className={`px-1.5 py-1 rounded border text-[10px] font-medium cursor-pointer truncate ${
-                      active
-                        ? 'border-amber-500 bg-amber-500/20 text-amber-200'
-                        : 'border-[#262B38] bg-[#0E1016] text-gray-300 hover:border-gray-500'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-            <input
-              type="range"
-              min={0.1}
-              max={2.0}
-              step={0.05}
-              value={transMenuClip.transitionDurationSec}
-              onChange={(e) =>
-                onUpdateClip(transMenuClip.id, {
-                  transitionDurationSec: Number(e.target.value),
-                })
-              }
-              className="w-full studio-slider"
-              aria-label={t.clipTransDurationLabel}
-            />
-            <button
-              type="button"
-              onClick={() => {
-                onSetClipTransition(transMenuClip.id, transMenuClip.transitionOut, true);
-                setTransMenu(null);
-              }}
-              className="w-full py-1 px-2 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-[10px] font-medium text-amber-300 cursor-pointer"
-            >
-              {t.applyTransToAllBtn}
-            </button>
-          </div>,
-          document.body
-        )}
-
-      {/* Portal: More Tools Menu */}
-      {moreMenuOpen &&
-        moreCoords &&
-        createPortal(
-          <div
-            ref={morePortalRef}
-            style={{ left: `${moreCoords.left}px`, bottom: `${moreCoords.bottom}px` }}
-            className="fixed z-50 w-52 rounded-lg border border-[#323849] bg-[#141822] shadow-2xl p-1.5 space-y-1"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                onAddBeatMarker();
-                setMoreMenuOpen(false);
-              }}
-              className="w-full flex items-center justify-between px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-cyan-300 cursor-pointer"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Flag className="w-3 h-3" />
-                {t.tapTempoBtn}
-              </span>
-              {config.manualBeatMarkers.length > 0 && (
-                <span className="font-mono text-[10px]">({config.manualBeatMarkers.length})</span>
-              )}
-            </button>
-
-            {config.manualBeatMarkers.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClearBeatMarkers();
-                  setMoreMenuOpen(false);
-                }}
-                className="w-full text-left px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-rose-300 cursor-pointer"
-              >
-                {t.clearMarkersBtn}
-              </button>
-            )}
-
-            {audio && (
-              <>
-                <div className="h-px bg-[#262B38] my-0.5" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetTrimStart(currentTime);
-                    setMoreMenuOpen(false);
-                  }}
-                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] font-mono text-gray-200 cursor-pointer"
-                >
-                  {t.setTrimInBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetTrimEnd(currentTime);
-                    setMoreMenuOpen(false);
-                  }}
-                  className="w-full text-left px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] font-mono text-gray-200 cursor-pointer"
-                >
-                  {t.setTrimOutBtn}
-                </button>
-              </>
-            )}
-
-            {mediaItems.length > 1 && (
-              <>
-                <div className="h-px bg-[#262B38] my-0.5" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    onReverseClips();
-                    setMoreMenuOpen(false);
-                  }}
-                  className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
-                >
-                  <ArrowLeftRight className="w-3 h-3 text-gray-400" />
-                  <span>{t.reverseClipsBtn}</span>
-                </button>
-                {onSortClipsByDate && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSortClipsByDate('asc');
-                        setMoreMenuOpen(false);
-                      }}
-                      className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
-                    >
-                      <Calendar className="w-3 h-3 text-gray-400" />
-                      <span>{t.timelineSortDateAsc}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSortClipsByDate('desc');
-                        setMoreMenuOpen(false);
-                      }}
-                      className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
-                    >
-                      <Calendar className="w-3 h-3 text-gray-400" />
-                      <span>{t.timelineSortDateDesc}</span>
-                    </button>
-                  </>
-                )}
-                {selectedIndex > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onReorderClip(selectedIndex, selectedIndex - 1);
-                      setMoreMenuOpen(false);
-                    }}
-                    className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-3 h-3" />
-                    <span>{t.clipMoveLeftBtn}</span>
-                  </button>
-                )}
-                {selectedIndex >= 0 && selectedIndex < mediaItems.length - 1 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onReorderClip(selectedIndex, selectedIndex + 1);
-                      setMoreMenuOpen(false);
-                    }}
-                    className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
-                  >
-                    <ChevronRight className="w-3 h-3" />
-                    <span>{t.clipMoveRightBtn}</span>
-                  </button>
-                )}
-              </>
-            )}
-            {(onToggleBottomAudioTrack ||
-              (mediaItems.some((m) => m.kind === 'video') && onMuteAllClipAudio)) && (
-              <>
-                <div className="h-px bg-[#262B38] my-0.5" />
-                {onToggleBottomAudioTrack && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onToggleBottomAudioTrack(config.showBottomAudioTrack === false);
-                      setMoreMenuOpen(false);
-                    }}
-                    className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-gray-200 cursor-pointer"
-                  >
-                    <Volume2 className="w-3 h-3 text-gray-400" />
-                    <span>
-                      {config.showBottomAudioTrack === false
-                        ? t.showBottomAudioTrackBtn
-                        : t.hideBottomAudioTrackBtn}
-                    </span>
-                  </button>
-                )}
-                {mediaItems.some((m) => m.kind === 'video') && onMuteAllClipAudio && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const allMuted = mediaItems.every(
-                        (m) => m.kind !== 'video' || m.clipAudioMuted
-                      );
-                      onMuteAllClipAudio(!allMuted);
-                      setMoreMenuOpen(false);
-                    }}
-                    className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded hover:bg-[#1E2330] text-[11px] text-amber-200 cursor-pointer"
-                  >
-                    <VolumeX className="w-3 h-3 text-amber-400" />
-                    <span>
-                      {mediaItems.every((m) => m.kind !== 'video' || m.clipAudioMuted)
-                        ? t.unmuteAllClipAudioBtn
-                        : t.muteAllClipAudioBtn}
-                    </span>
-                  </button>
-                )}
-              </>
-            )}
-          </div>,
-          document.body
-        )}
+      <TimelinePortals
+        lang={lang}
+        t={t}
+        config={config}
+        audio={audio}
+        mediaItems={mediaItems}
+        fxOverlays={fxOverlays}
+        selectedClip={selectedClip}
+        selectedIndex={selectedIndex}
+        currentTime={currentTime}
+        trackBpm={trackBpm}
+        beatSyncMotion={beatSyncMotion}
+        setBeatSyncMotion={setBeatSyncMotion}
+        beatMetronomeEnabled={beatMetronomeEnabled}
+        transitionOptions={transitionOptions}
+        genMenuOpen={genMenuOpen}
+        genCoords={genCoords}
+        genPortalRef={genPortalRef}
+        genTarget={genTarget}
+        setGenTarget={setGenTarget}
+        onPickGenerator={handlePickGenerator}
+        beatSyncOpen={beatSyncOpen}
+        beatSyncCoords={beatSyncCoords}
+        beatSyncPortalRef={beatSyncPortalRef}
+        setBeatSyncOpen={setBeatSyncOpen}
+        transMenu={transMenu}
+        transMenuClip={transMenuClip}
+        transPortalRef={transPortalRef}
+        setTransMenu={setTransMenu}
+        moreMenuOpen={moreMenuOpen}
+        moreCoords={moreCoords}
+        morePortalRef={morePortalRef}
+        setMoreMenuOpen={setMoreMenuOpen}
+        onAutoBeatSyncClips={onAutoBeatSyncClips}
+        onUpdateConfig={onUpdateConfig}
+        onToggleMetronome={onToggleMetronome}
+        onSnapFxOverlaysToBeats={onSnapFxOverlaysToBeats}
+        onSetClipTransition={onSetClipTransition}
+        onUpdateClip={onUpdateClip}
+        onAddBeatMarker={onAddBeatMarker}
+        onClearBeatMarkers={onClearBeatMarkers}
+        onSetTrimStart={onSetTrimStart}
+        onSetTrimEnd={onSetTrimEnd}
+        onReverseClips={onReverseClips}
+        onSortClipsByDate={onSortClipsByDate}
+        onReorderClip={onReorderClip}
+        onToggleBottomAudioTrack={onToggleBottomAudioTrack}
+        onMuteAllClipAudio={onMuteAllClipAudio}
+      />
     </section>
   );
 }

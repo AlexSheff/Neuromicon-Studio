@@ -253,11 +253,129 @@ export async function extractJpegExifDateMs(blob: Blob): Promise<number | undefi
   }
 }
 
+const MP4_EPOCH_OFFSET_SEC = 2082844800; // Seconds between 1904-01-01 and 1970-01-01 UTC
+const MP4_MAX_BOX_READ_BYTES = 8 * 1024 * 1024; // Safety cap when reading a moov box into memory
+
+function validateMp4Seconds(secondsSince1904: number): number | undefined {
+  if (!Number.isFinite(secondsSince1904) || secondsSince1904 <= MP4_EPOCH_OFFSET_SEC) {
+    return undefined;
+  }
+  const unixMs = (secondsSince1904 - MP4_EPOCH_OFFSET_SEC) * 1000;
+  if (!Number.isFinite(unixMs) || unixMs <= 0) return undefined;
+  const year = new Date(unixMs).getUTCFullYear();
+  if (year < MIN_VALID_YEAR || year > MAX_VALID_YEAR) return undefined;
+  return Math.round(unixMs);
+}
+
+/**
+ * Parses `mvhd` creation_time from an MP4/MOV/M4V byte buffer (either a full small file
+ * or an extracted `moov` box). Handles version 0 (32-bit) and version 1 (64-bit) headers
+ * and both standard and 64-bit (`largesize`) box headers.
+ */
+export function parseMp4CreationTimeMsFromBytes(bytes: Uint8Array): number | undefined {
+  if (bytes.byteLength < 20) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  const scanContainer = (start: number, end: number, depth: number): number | undefined => {
+    if (depth > 3) return undefined;
+    let offset = start;
+    while (offset + 8 <= end) {
+      let boxSize = view.getUint32(offset, false);
+      const boxType = readAscii(view, offset + 4, 4);
+      let headerSize = 8;
+      if (boxSize === 1) {
+        if (offset + 16 > end) break;
+        const hi = view.getUint32(offset + 8, false);
+        const lo = view.getUint32(offset + 12, false);
+        boxSize = hi * 0x100000000 + lo;
+        headerSize = 16;
+      } else if (boxSize === 0) {
+        boxSize = end - offset;
+      }
+      if (boxSize < headerSize || offset + boxSize > end) break;
+
+      const bodyStart = offset + headerSize;
+      const bodyEnd = offset + boxSize;
+
+      if (boxType === 'mvhd' && bodyEnd - bodyStart >= 12) {
+        const version = view.getUint8(bodyStart);
+        if (version === 0 && bodyStart + 8 <= bodyEnd) {
+          const createdSec = view.getUint32(bodyStart + 4, false);
+          return validateMp4Seconds(createdSec);
+        }
+        if (version === 1 && bodyStart + 12 <= bodyEnd) {
+          const hi = view.getUint32(bodyStart + 4, false);
+          const lo = view.getUint32(bodyStart + 8, false);
+          const createdSec = hi * 0x100000000 + lo;
+          return validateMp4Seconds(createdSec);
+        }
+      } else if (boxType === 'moov') {
+        const found = scanContainer(bodyStart, bodyEnd, depth + 1);
+        if (found !== undefined) return found;
+      }
+
+      offset = bodyEnd;
+    }
+    return undefined;
+  };
+
+  return scanContainer(0, bytes.byteLength, 0);
+}
+
+/**
+ * Walks only top-level ISO BMFF box headers via `blob.slice()` to locate `moov`
+ * (works whether `moov` is at the start or tail of a large video file without reading `mdat`).
+ */
+export async function extractMp4CreationTimeMs(blob: Blob, fileName = ''): Promise<number | undefined> {
+  if (!blob || blob.size < 24) return undefined;
+  const isMp4Like =
+    blob.type === 'video/mp4' ||
+    blob.type === 'video/quicktime' ||
+    blob.type === 'video/x-m4v' ||
+    /\.(mp4|mov|m4v)$/i.test(fileName);
+  if (!isMp4Like) return undefined;
+
+  try {
+    let offset = 0;
+    const maxBoxes = 64;
+    for (let i = 0; i < maxBoxes && offset + 8 <= blob.size; i++) {
+      const hdrBuf = await blob.slice(offset, Math.min(blob.size, offset + 16)).arrayBuffer();
+      if (hdrBuf.byteLength < 8) break;
+      const hv = new DataView(hdrBuf);
+      let boxSize = hv.getUint32(0, false);
+      const boxType = readAscii(hv, 4, 4);
+      let headerSize = 8;
+      if (boxSize === 1) {
+        if (hdrBuf.byteLength < 16) break;
+        const hi = hv.getUint32(8, false);
+        const lo = hv.getUint32(12, false);
+        boxSize = hi * 0x100000000 + lo;
+        headerSize = 16;
+      } else if (boxSize === 0) {
+        boxSize = blob.size - offset;
+      }
+      if (!Number.isFinite(boxSize) || boxSize < headerSize || offset + boxSize > blob.size) {
+        break;
+      }
+      if (boxType === 'moov') {
+        const readLen = Math.min(boxSize, MP4_MAX_BOX_READ_BYTES);
+        const moovBuf = await blob.slice(offset, offset + readLen).arrayBuffer();
+        return parseMp4CreationTimeMsFromBytes(new Uint8Array(moovBuf));
+      }
+      offset += boxSize;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 /**
  * Resolves best available media creation timestamp:
  * 1. JPEG EXIF capture time (DateTimeOriginal / DateTimeDigitized / DateTime)
- * 2. Timestamp encoded in the filename (IMG_20250412_183045, PXL_..., Screenshot_..., WhatsApp)
- * 3. File.lastModified metadata
+ * 2. MP4/MOV/M4V container `moov -> mvhd` creation_time
+ * 3. Timestamp encoded in the filename (IMG_20250412_183045, PXL_..., Screenshot_..., WhatsApp)
+ * 4. File.lastModified metadata
  */
 export async function resolveMediaCreatedAtMs(
   blob: Blob | undefined,
@@ -266,6 +384,8 @@ export async function resolveMediaCreatedAtMs(
   if (blob) {
     const exifMs = await extractJpegExifDateMs(blob);
     if (exifMs !== undefined) return exifMs;
+    const mp4Ms = await extractMp4CreationTimeMs(blob, fileName);
+    if (mp4Ms !== undefined) return mp4Ms;
   }
   const nameMs = parseDateFromFileName(fileName);
   if (nameMs !== undefined) return nameMs;

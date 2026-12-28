@@ -3,6 +3,8 @@ import {
   ClipOverlayGenerator,
   ClipTransform,
   MediaBinItem,
+  MediaRoleTag,
+  MediaVisualAnalysis,
   SlideTransitionType,
   StudioConfig,
   VisualMediaState,
@@ -32,6 +34,8 @@ export interface SerializedBinItem {
   defaultPlaybackRate?: number;
   defaultTransitionOut?: SlideTransitionType;
   defaultClipAudioMuted?: boolean;
+  roleTag?: MediaRoleTag;
+  visualAnalysis?: MediaVisualAnalysis;
   blobKey?: string;
 }
 
@@ -351,6 +355,8 @@ export function serializeStudioState(
       defaultPlaybackRate: b.defaultPlaybackRate,
       defaultTransitionOut: b.defaultTransitionOut,
       defaultClipAudioMuted: b.defaultClipAudioMuted,
+      roleTag: b.roleTag,
+      visualAnalysis: b.visualAnalysis,
       blobKey: b.url ? blobKeyMap.get(b.url) : undefined,
     })),
     clips: mediaItems.map((m) => ({

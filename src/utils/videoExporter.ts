@@ -27,6 +27,10 @@ import {
   resolveCalibratedBeatGrid,
   resolveSlideshowBeatCuts,
 } from './audioAnalyzer';
+import {
+  computeBufferRmsGain,
+  resolveClipAudioFadeSec,
+} from './clipAudioMix';
 import { renderStudioFrame } from './canvasRenderer';
 
 export interface ExportDimensions {
@@ -401,13 +405,29 @@ async function renderTrimmedAudioWithFades(
     clipSrc.buffer = clip.decodedAudioBuffer;
     clipSrc.loop = true;
     clipSrc.playbackRate.value = clip.playbackRate || 1;
+    const segDur = Math.max(0.02, seg.endSec - seg.startSec);
+    const bufDur = clip.decodedAudioBuffer.duration || 1;
+    const offsetInClip = ((clip.sourceStartSec % bufDur) + bufDur) % bufDur;
+    const normGain = computeBufferRmsGain(
+      clip.decodedAudioBuffer,
+      offsetInClip,
+      segDur * (clip.playbackRate || 1)
+    );
+    const targetGain = Math.max(0, Math.min(2.0, clip.clipAudioVolume * normGain));
+    const fadeSec = resolveClipAudioFadeSec(segDur);
+
     const clipGainNode = offline.createGain();
-    clipGainNode.gain.value = clip.clipAudioVolume;
+    if (fadeSec > 0.004 && segDur > fadeSec * 2 + 0.002) {
+      clipGainNode.gain.setValueAtTime(0.0001, seg.startSec);
+      clipGainNode.gain.linearRampToValueAtTime(targetGain, seg.startSec + fadeSec);
+      clipGainNode.gain.setValueAtTime(targetGain, seg.endSec - fadeSec);
+      clipGainNode.gain.linearRampToValueAtTime(0.0001, seg.endSec);
+    } else {
+      clipGainNode.gain.setValueAtTime(targetGain, seg.startSec);
+    }
     clipSrc.connect(clipGainNode);
     clipGainNode.connect(offline.destination);
 
-    const bufDur = clip.decodedAudioBuffer.duration || 1;
-    const offsetInClip = ((clip.sourceStartSec % bufDur) + bufDur) % bufDur;
     clipSrc.start(seg.startSec, offsetInClip);
     clipSrc.stop(seg.endSec);
 
