@@ -14,9 +14,12 @@ import { useMediaImport } from './hooks/useMediaImport';
 import { useMediaVisualAnalysis } from './hooks/useMediaVisualAnalysis';
 import { useOverlaysAndFx } from './hooks/useOverlaysAndFx';
 import { usePlaybackClock } from './hooks/usePlaybackClock';
+import { usePlaybackTransport } from './hooks/usePlaybackTransport';
 import { useProjectAutosave } from './hooks/useProjectAutosave';
 import { useProjectFileIO } from './hooks/useProjectFileIO';
+import { useStudioExportHelpers } from './hooks/useStudioExportHelpers';
 import { collectSnapshotBlobUrls, useStudioHistory } from './hooks/useStudioHistory';
+import { useStudioShortcuts } from './hooks/useStudioShortcuts';
 import { snapshotSegmentDurations, useTimelineEditing } from './hooks/useTimelineEditing';
 import { tFor } from './i18n';
 import {
@@ -47,11 +50,7 @@ import {
 import { renderStudioFrame } from './utils/canvasRenderer';
 import { DEFAULT_STUDIO_CONFIG } from './utils/presets';
 import { proceduralShaderEngine } from './utils/proceduralShaders';
-import { formatSrtTime } from './utils/subtitleParser';
-import {
-  buildSocialMetadataText,
-  resolveExportDimensions,
-} from './utils/videoExporter';
+import { resolveExportDimensions } from './utils/videoExporter';
 
 const ExportModal = lazy(() =>
   import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
@@ -1292,95 +1291,26 @@ export default function App() {
       setSaveStatus,
     });
 
-  const handleSeekAbsolute = useCallback(
-    (sec: number) => {
-      const bounds = getEffectiveTimelineBounds(
-        configRef.current,
-        mediaItemsRef.current,
-        audioRef.current
-      );
-      const clamped = Math.max(0, Math.min(bounds.maxSeek, sec));
-      currentTimeRef.current = clamped;
-      smoothStateRef.current = createSmoothState();
-      setCurrentTime(clamped);
-      if (isPlaying) {
-        startPlaybackAt(clamped);
-      } else {
-        syncVideosAtLocalTime(Math.max(0, clamped - bounds.trimBase), false);
-      }
-    },
-    [getEffectiveTimelineBounds, isPlaying, startPlaybackAt, syncVideosAtLocalTime]
-  );
-
-  const handleTogglePlay = useCallback(() => {
-    if (isPlaying) {
-      stopPlayback();
-    } else {
-      const bounds = getEffectiveTimelineBounds(
-        configRef.current,
-        mediaItemsRef.current,
-        audioRef.current
-      );
-      const startAt =
-        currentTimeRef.current >= bounds.trimBase &&
-        currentTimeRef.current < bounds.trimEnd - 0.15
-          ? currentTimeRef.current
-          : bounds.trimBase;
-      startPlaybackAt(startAt);
-    }
-  }, [getEffectiveTimelineBounds, isPlaying, startPlaybackAt, stopPlayback]);
-
-  const handleResetToTrimStart = useCallback(() => {
-    stopPlayback();
-    const bounds = getEffectiveTimelineBounds(
-      configRef.current,
-      mediaItemsRef.current,
-      audioRef.current
-    );
-    currentTimeRef.current = bounds.trimBase;
-    setCurrentTime(bounds.trimBase);
-    syncVideosAtLocalTime(0, false);
-  }, [getEffectiveTimelineBounds, stopPlayback, syncVideosAtLocalTime]);
-
-  const handleStepFrame = useCallback(
-    (deltaFrames: -1 | 1) => {
-      if (isPlaying) stopPlayback();
-      const fps = Math.max(1, configRef.current.fps || 30);
-      handleSeekAbsolute(currentTimeRef.current + deltaFrames * (1 / fps));
-    },
-    [handleSeekAbsolute, isPlaying, stopPlayback]
-  );
-
-  const handleJumpCut = useCallback(
-    (direction: -1 | 1) => {
-      const bounds = getEffectiveTimelineBounds(
-        configRef.current,
-        mediaItemsRef.current,
-        audioRef.current
-      );
-      const segments = computeClipTimelineSegments(
-        mediaItemsRef.current,
-        bounds.clipDuration,
-        configRef.current,
-        beatCutTimestamps
-      );
-      const points = new Set<number>([bounds.trimBase, bounds.trimEnd]);
-      for (const seg of segments) {
-        points.add(Number((bounds.trimBase + seg.startSec).toFixed(3)));
-        points.add(Number((bounds.trimBase + seg.endSec).toFixed(3)));
-      }
-      const sorted = Array.from(points).sort((a, b) => a - b);
-      const cur = currentTimeRef.current;
-      if (direction < 0) {
-        const prev = [...sorted].reverse().find((p) => p < cur - 0.05);
-        handleSeekAbsolute(prev ?? bounds.trimBase);
-      } else {
-        const next = sorted.find((p) => p > cur + 0.05);
-        handleSeekAbsolute(next ?? bounds.trimEnd);
-      }
-    },
-    [beatCutTimestamps, getEffectiveTimelineBounds, handleSeekAbsolute]
-  );
+  const {
+    handleSeekAbsolute,
+    handleTogglePlay,
+    handleResetToTrimStart,
+    handleStepFrame,
+    handleJumpCut,
+  } = usePlaybackTransport({
+    configRef,
+    mediaItemsRef,
+    audioRef,
+    currentTimeRef,
+    smoothStateRef,
+    isPlaying,
+    beatCutTimestamps,
+    getEffectiveTimelineBounds,
+    startPlaybackAt,
+    stopPlayback,
+    syncVideosAtLocalTime,
+    setCurrentTime,
+  });
 
   const drawOnce = useCallback(
     (dtSec = 1 / 60) => {
@@ -1546,120 +1476,11 @@ export default function App() {
     }
   }, [config.audioGain]);
 
-  // Global Keyboard Shortcuts (ignoring text inputs & interactive controls)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-
-      const isInteractiveControl = Boolean(
-        target?.closest('button, a, [role="slider"], [role="button"], [role="menuitem"], [role="option"]')
-      );
-
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyD') {
-        e.preventDefault();
-        if (selectedFxIdRef.current) {
-          handleDuplicateFxOverlay(selectedFxIdRef.current);
-        } else if (selectedClipIdRef.current) {
-          handleDuplicateClip(selectedClipIdRef.current);
-        }
-        return;
-      }
-      if (e.code === 'Space') {
-        if (isInteractiveControl) return;
-        e.preventDefault();
-        handleTogglePlay();
-        return;
-      }
-      if (e.code === 'KeyS' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-        if (isInteractiveControl) return;
-        e.preventDefault();
-        handleSplitClipAtPlayhead();
-        return;
-      }
-      if (e.code === 'KeyI' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (isInteractiveControl) return;
-        e.preventDefault();
-        handleSetTrimStart(currentTimeRef.current);
-        return;
-      }
-      if (e.code === 'KeyO' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (isInteractiveControl) return;
-        e.preventDefault();
-        handleSetTrimEnd(currentTimeRef.current);
-        return;
-      }
-      if (e.code === 'KeyM' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (isInteractiveControl) return;
-        e.preventDefault();
-        if (e.shiftKey) {
-          handleTogglePreviewMute();
-        } else {
-          handleAddBeatMarker();
-        }
-        return;
-      }
-      if (e.code === 'Comma' && !e.altKey) {
-        if (isInteractiveControl) return;
-        e.preventDefault();
-        handleStepFrame(-1);
-        return;
-      }
-      if (e.code === 'Period' && !e.altKey) {
-        if (isInteractiveControl) return;
-        e.preventDefault();
-        handleStepFrame(1);
-        return;
-      }
-      if ((e.code === 'Delete' || e.code === 'Backspace') && !isInteractiveControl) {
-        e.preventDefault();
-        handleRippleDeleteSelected();
-        return;
-      }
-      if (e.code === 'ArrowLeft') {
-        if (target?.closest('[role="slider"]')) return;
-        e.preventDefault();
-        handleSeekAbsolute(currentTimeRef.current - (e.shiftKey ? 2.0 : 0.5));
-        return;
-      }
-      if (e.code === 'ArrowRight') {
-        if (target?.closest('[role="slider"]')) return;
-        e.preventDefault();
-        handleSeekAbsolute(currentTimeRef.current + (e.shiftKey ? 2.0 : 0.5));
-        return;
-      }
-      if (e.code === 'ArrowUp' && !isInteractiveControl) {
-        e.preventDefault();
-        handleChangePreviewVolume(Number((previewVolumeRef.current + 0.05).toFixed(2)));
-        return;
-      }
-      if (e.code === 'ArrowDown' && !isInteractiveControl) {
-        e.preventDefault();
-        handleChangePreviewVolume(Number((previewVolumeRef.current - 0.05).toFixed(2)));
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
+  useStudioShortcuts({
+    currentTimeRef,
+    selectedClipIdRef,
+    selectedFxIdRef,
+    previewVolumeRef,
     handleAddBeatMarker,
     handleChangePreviewVolume,
     handleDuplicateClip,
@@ -1674,7 +1495,7 @@ export default function App() {
     handleTogglePlay,
     handleTogglePreviewMute,
     handleUndo,
-  ]);
+  });
 
   const resyncPreviewAfterExport = useCallback(() => {
     const items = mediaItemsRef.current;
@@ -1705,133 +1526,23 @@ export default function App() {
     resyncPreviewAfterExport,
   });
 
-  const handleDownloadMetadataTxt = useCallback(() => {
-    if (!audio && mediaItems.length === 0) return;
-    const dims = resolveExportDimensions(
-      config.aspectMode,
+  const { handleDownloadMetadataTxt, handleSnapshotPng, handleExportSrt } =
+    useStudioExportHelpers({
+      audio,
       mediaItems,
-      config.customWidth,
-      config.customHeight
-    );
-    const clipDurationOverride = audio
-      ? undefined
-      : getEffectiveTimelineBounds(config, mediaItems, null).clipDuration;
-    const content = buildSocialMetadataText(config, audio, dims, clipDurationOverride);
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(config.titleText || 'track').replace(/[<>:"/\\|?*]/g, '')}_description.txt`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, [audio, config, getEffectiveTimelineBounds, mediaItems]);
-
-  const handleSnapshotPng = useCallback(() => {
-    const cfg = configRef.current;
-    const dims = resolveExportDimensions(
-      cfg.aspectMode,
-      mediaItemsRef.current,
-      cfg.customWidth,
-      cfg.customHeight
-    );
-    const snapCanvas = document.createElement('canvas');
-    snapCanvas.width = dims.width;
-    snapCanvas.height = dims.height;
-    const ctx = snapCanvas.getContext('2d');
-    if (!ctx) return;
-
-    const bounds = getEffectiveTimelineBounds(cfg, mediaItemsRef.current, audioRef.current);
-    const clipDuration = bounds.clipDuration;
-    const absTime = currentTimeRef.current;
-    const localTime = Math.max(0, Math.min(clipDuration, absTime - bounds.trimBase));
-
-    let analysisMono = monoDataRef.current;
-    let analysisSampleRate = audioRef.current?.sampleRate || 48000;
-    let analysisTime = absTime;
-    if (!audioRef.current && analysisMono.length === 0 && mediaItemsRef.current.length > 0) {
-      const slice = resolveActiveSlideshowSlice(
-        mediaItemsRef.current,
-        localTime,
-        clipDuration,
-        cfg,
-        beatCutTimestamps
-      );
-      const activeClip =
-        slice.activeIndex !== null ? mediaItemsRef.current[slice.activeIndex] : undefined;
-      if (
-        activeClip?.decodedAudioBuffer &&
-        !activeClip.clipAudioMuted &&
-        activeClip.clipAudioVolume > 0.01
-      ) {
-        analysisMono = getCachedClipMono(activeClip.decodedAudioBuffer);
-        analysisSampleRate = activeClip.decodedAudioBuffer.sampleRate;
-        const vDur = activeClip.videoDuration || activeClip.decodedAudioBuffer.duration || 1;
-        analysisTime =
-          (activeClip.sourceStartSec + slice.slideLocalTime * (activeClip.playbackRate || 1)) %
-          Math.max(0.1, vDur);
-      }
-    }
-
-    const metrics = analyzeAudioAtTime(
-      analysisMono,
-      analysisSampleRate,
-      analysisTime,
-      cfg.beatSensitivity,
-      undefined,
-      cfg.visualizerSmoothing,
-      1 / 30
-    );
-
-    renderStudioFrame({
-      ctx,
-      width: dims.width,
-      height: dims.height,
-      localTime,
-      absTime,
-      clipDuration,
-      metrics,
-      config: cfg,
-      mediaItems: mediaItemsRef.current,
+      config,
+      configRef,
+      mediaItemsRef,
+      audioRef,
+      currentTimeRef,
+      monoDataRef,
+      reducedMotionRef,
+      langRef,
       beatCutTimestamps,
-      reducedMotion: reducedMotionRef.current,
-      isExport: true,
+      getEffectiveTimelineBounds,
+      getCachedClipMono,
+      showUndoToast,
     });
-
-    snapCanvas.toBlob((blob) => {
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      const safeTitle =
-        (cfg.titleText || 'neuromicon-frame').replace(/[<>:"/\\|?*]/g, '').trim() ||
-        'neuromicon-frame';
-      a.download = `${safeTitle}_${dims.width}x${dims.height}.png`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showUndoToast(`${tFor(langRef.current).snapshotSavedNotice} (${dims.width}×${dims.height})`);
-    }, 'image/png');
-  }, [beatCutTimestamps, getEffectiveTimelineBounds, showUndoToast]);
-
-  const handleExportSrt = useCallback(() => {
-    const subs = configRef.current.subtitles;
-    if (subs.length === 0) return;
-    const srtBody = subs
-      .map(
-        (cue, idx) =>
-          `${idx + 1}\n${formatSrtTime(cue.startSec)} --> ${formatSrtTime(cue.endSec)}\n${cue.text}\n`
-      )
-      .join('\n');
-    const blob = new Blob([srtBody], { type: 'application/x-subrip;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    const safeTitle =
-      (configRef.current.titleText || 'subtitles').replace(/[<>:"/\\|?*]/g, '').trim() ||
-      'subtitles';
-    a.download = `${safeTitle}.srt`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, []);
 
   const handleSelectSection = useCallback((section: 'media' | InspectorTab) => {
     if (section === 'media') {
