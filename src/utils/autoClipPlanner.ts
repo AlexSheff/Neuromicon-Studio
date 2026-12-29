@@ -396,7 +396,9 @@ export function generateAutoClipPlan(
           if (
             cur.transitionOut === 'crossfade' ||
             cur.transitionOut === 'dip_black' ||
-            cur.transitionOut === 'zoom_cross'
+            cur.transitionOut === 'zoom_cross' ||
+            cur.transitionOut === 'slide' ||
+            cur.transitionOut === 'wipe_right'
           ) {
             cur.transitionOut = 'cut';
             cur.transitionDurationSec = 0;
@@ -1321,24 +1323,54 @@ export function generateAutoClipPlan(
           prevAssigned !== null &&
           nextAssigned !== null &&
           binKeyById.get(prevAssigned.binItemId) === binKeyById.get(nextAssigned.binItemId);
+        const prevAsset = prevAssigned
+          ? pool.find((p) => p.binItem.id === prevAssigned.binItemId)
+          : undefined;
         if (
           prevAssigned !== null &&
+          prevAsset &&
+          prevAsset.kind === 'video' &&
           !createsAdjRepeat &&
-          binItems.find((b) => b.id === prevAssigned.binItemId)?.kind === 'video' &&
           workingSlots[i - 1].dur + slot.dur <= hardMaxDur + 1.2
         ) {
           const prevSlot = workingSlots[i - 1];
           const mergedDur = Number((prevSlot.dur + slot.dur).toFixed(3));
-          const asset = pool.find((p) => p.binItem.id === prevAssigned.binItemId);
-          const maxSafeEnd = asset && asset.kind === 'video' ? asset.initEnd : prevAssigned.sourceStartSec + mergedDur * prevAssigned.playbackRate;
-          if (
-            prevAssigned.sourceStartSec + mergedDur * prevAssigned.playbackRate <=
-            maxSafeEnd + 0.05
-          ) {
+          const oldEndSrc = prevAssigned.sourceStartSec + prevSlot.dur * prevAssigned.playbackRate;
+          const newEndSrc = prevAssigned.sourceStartSec + mergedDur * prevAssigned.playbackRate;
+          const priorSlices = usedSlicesByKey.get(prevAsset.contentKey) ?? [];
+          // Ensure extending this slice's tail does not collide with any other already-placed slice of the same video
+          const tailOverlapsOther = priorSlices.some(([ps, pe]) => {
+            const isSelfSlice =
+              Math.abs(ps - prevAssigned.sourceStartSec) < 0.05 && Math.abs(pe - oldEndSrc) < 0.12;
+            if (isSelfSlice) return false;
+            return newEndSrc > ps - slicePad && oldEndSrc < pe + slicePad;
+          });
+          if (!tailOverlapsOther && newEndSrc <= prevAsset.initEnd + 0.05) {
             prevSlot.dur = mergedDur;
             prevSlot.beatEndIdx = slot.beatEndIdx;
+            prevSlot.cutImpact = slot.cutImpact;
             prevSlot.isPreDrop = slot.isPreDrop;
             prevAssigned.durationSec = mergedDur;
+            prevAssigned.cutImpact = Number(slot.cutImpact.toFixed(3));
+            // Keep usedSlicesByKey and freeRangesByKey synchronized so Pass B never re-picks the absorbed tail
+            const updatedSlices = priorSlices.map(([ps, pe]): [number, number] =>
+              Math.abs(ps - prevAssigned.sourceStartSec) < 0.05 && Math.abs(pe - oldEndSrc) < 0.12
+                ? [ps, Number(newEndSrc.toFixed(2))]
+                : [ps, pe]
+            );
+            usedSlicesByKey.set(prevAsset.contentKey, updatedSlices);
+            const curFree = freeRangesByKey.get(prevAsset.contentKey) ?? [];
+            const nextFree: Array<[number, number]> = [];
+            for (const rngPair of curFree) {
+              nextFree.push(
+                ...subtractUsedIntervals(
+                  rngPair,
+                  [[Math.max(0, oldEndSrc - 0.02), newEndSrc + slicePad]],
+                  minSliceKeep
+                )
+              );
+            }
+            freeRangesByKey.set(prevAsset.contentKey, nextFree);
             workingSlots.splice(i, 1);
             assigned.splice(i, 1);
             i--;

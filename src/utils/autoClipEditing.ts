@@ -453,11 +453,45 @@ export function planSectionRegeneration(
   const safeEnd = Math.max(safeStart + 0.5, Number(sectionEndSec.toFixed(3)));
   const span = Number((safeEnd - safeStart).toFixed(3));
 
-  const preservedClips = existingItems.filter((c) => {
-    const cs = c.startSec ?? 0;
-    const ce = cs + (c.durationSec || 0);
-    return ce <= safeStart + 0.05 || cs >= safeEnd - 0.05;
-  });
+  const preservedClips: VisualMediaState[] = [];
+  for (const c of existingItems) {
+    const cs = Math.max(0, c.startSec ?? 0);
+    const cd = Math.max(0.4, c.durationSec || 0.4);
+    const ce = cs + cd;
+    if (ce <= safeStart + 0.05 || cs >= safeEnd - 0.05) {
+      preservedClips.push(c);
+      continue;
+    }
+    const leftDur = Number((safeStart - cs).toFixed(3));
+    if (leftDur >= 0.4) {
+      preservedClips.push({
+        ...c,
+        startSec: Number(cs.toFixed(3)),
+        durationSec: leftDur,
+        transitionOut: 'cut',
+        transitionDurationSec: 0,
+      });
+    }
+    const rightDur = Number((ce - safeEnd).toFixed(3));
+    if (rightDur >= 0.4) {
+      const rate = Math.max(0.25, c.playbackRate || 1);
+      const rawNextStart = (c.sourceStartSec || 0) + (safeEnd - cs) * rate;
+      const vDur = c.videoDuration || 0;
+      const nextSourceStart =
+        c.kind === 'video'
+          ? Number((vDur > 0.2 ? rawNextStart % vDur : rawNextStart).toFixed(2))
+          : c.sourceStartSec;
+      const alreadyKeptLeft = leftDur >= 0.4;
+      preservedClips.push({
+        ...c,
+        id: alreadyKeptLeft ? `${c.id}-tail` : c.id,
+        startSec: safeEnd,
+        durationSec: rightDur,
+        sourceStartSec: nextSourceStart,
+        videoElement: alreadyKeptLeft ? undefined : c.videoElement,
+      });
+    }
+  }
 
   const usedUrls = new Set<string>();
   const usedContentKeys = new Set<string>();

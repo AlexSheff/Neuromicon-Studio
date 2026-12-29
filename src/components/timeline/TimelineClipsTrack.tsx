@@ -402,9 +402,6 @@ export function TimelineClipsTrack({
                                     const activeGroupIds = effectiveSelectedIds.includes(clip.id)
                                       ? effectiveSelectedIds
                                       : [clip.id];
-                                    if (!effectiveSelectedIds.includes(clip.id)) {
-                                      onSelectClip(clip.id);
-                                    }
                                     const groupSegs = clipSegments.filter((s) =>
                                       activeGroupIds.includes(mediaItems[s.clipIndex]?.id || '')
                                     );
@@ -448,6 +445,9 @@ export function TimelineClipsTrack({
                                       ) {
                                         return;
                                       }
+                                      if (!drag.hasMoved && !effectiveSelectedIds.includes(clip.id)) {
+                                        onSelectClip(clip.id);
+                                      }
                                       drag.hasMoved = true;
                                       lastDragMovedRef.current = true;
                                       const seqW =
@@ -475,9 +475,16 @@ export function TimelineClipsTrack({
                                     safeReleasePointerCapture(e.currentTarget, e.pointerId);
                                     if (clipResizeRef.current?.clipId === clip.id) {
                                       e.stopPropagation();
-                                      lastDragMovedRef.current = clipResizeRef.current.hasMoved;
+                                      const moved = clipResizeRef.current.hasMoved;
+                                      lastDragMovedRef.current = moved;
                                       clipResizeRef.current = null;
                                       setClipDragHud(null);
+                                      if (moved) {
+                                        // Guard against browsers omitting click after pointer-capture drag so next click is never swallowed
+                                        window.setTimeout(() => {
+                                          lastDragMovedRef.current = false;
+                                        }, 0);
+                                      }
                                     }
                                   }}
                                   onPointerCancel={(e) => {

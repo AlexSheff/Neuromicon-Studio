@@ -678,6 +678,7 @@ export function useMediaBin({
           : insertClipAfterSelection(prev, newScene, selectedClipIdRef.current)
       );
       setSelectedClipId(id);
+      setSelectedClipIds([id]);
       setSelectedFxId(null);
     },
     [
@@ -692,6 +693,7 @@ export function useMediaBin({
       selectedClipIdRef,
       setMediaItems,
       setSelectedClipId,
+      setSelectedClipIds,
       setSelectedFxId,
     ]
   );

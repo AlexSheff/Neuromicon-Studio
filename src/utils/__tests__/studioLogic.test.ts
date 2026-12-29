@@ -4651,5 +4651,170 @@ test('thumbnailCache produces deterministic collision-free keys and caches data 
   clearMemoryThumbnailCache();
 });
 
+test('planSectionRegeneration trims partially overlapping and spanning clips instead of leaving gaps', () => {
+  const binItems: MediaBinItem[] = [
+    {
+      id: 'fill-1',
+      kind: 'image',
+      fileName: 'fill1.jpg',
+      url: 'blob:fill1',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    },
+    {
+      id: 'fill-2',
+      kind: 'image',
+      fileName: 'fill2.jpg',
+      url: 'blob:fill2',
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    },
+  ];
+  const beatGrid = {
+    bpm: 120,
+    exactBpm: 120,
+    beatSec: 0.5,
+    beats: Array.from({ length: 33 }, (_, i) => i * 0.5),
+    downbeatOffset: 0,
+  };
+  const cfg = {
+    mode: 'auto_rhythm' as const,
+    rhythm: 'auto' as const,
+    transitionStyle: 'musical' as const,
+    motionLevel: 'gentle' as const,
+    targetMode: 'replace' as const,
+    minClipSec: 1.5,
+    maxClipSec: 4,
+    targetDurationSec: null,
+    avoidAdjacentRepeat: true,
+    shuffleOrder: false,
+    excludeEdgeSec: 0,
+    allowReuseWhenExhausted: true,
+    variationSeed: 3,
+  };
+
+  // Case A: left clip overlaps [4, 8], right clip overlaps [4, 8]
+  const partial: VisualMediaState[] = [
+    {
+      ...makeClip('left-ov', 5.5),
+      id: 'left-ov',
+      kind: 'image',
+      url: 'blob:l',
+      fileName: 'l.jpg',
+      startSec: 0,
+      transitionOut: 'crossfade',
+      transitionDurationSec: 0.5,
+    },
+    {
+      ...makeClip('right-ov', 6),
+      id: 'right-ov',
+      kind: 'video',
+      url: 'blob:r',
+      fileName: 'r.mp4',
+      startSec: 6,
+      sourceStartSec: 1,
+      videoDuration: 10,
+    },
+  ];
+  const resPartial = planSectionRegeneration(partial, binItems, beatGrid, [], 0, 4, 8, cfg, { hasAudio: true });
+  const leftKept = resPartial.preservedClips.find((c) => c.id === 'left-ov');
+  const rightKept = resPartial.preservedClips.find((c) => c.id === 'right-ov');
+  assert.ok(leftKept);
+  assert.ok(rightKept);
+  assert.equal(leftKept.startSec, 0);
+  assert.ok(Math.abs(leftKept.durationSec - 4) < 0.01);
+  assert.equal(leftKept.transitionOut, 'cut');
+  assert.equal(leftKept.transitionDurationSec, 0);
+  assert.ok(Math.abs((rightKept.startSec ?? 0) - 8) < 0.01);
+  assert.ok(Math.abs(rightKept.durationSec - 4) < 0.01);
+  assert.ok(Math.abs((rightKept.sourceStartSec ?? 0) - 3) < 0.01);
+
+  // Case B: single video clip spanning across [4, 8] splits into head + unique '-tail'
+  const spanning: VisualMediaState[] = [
+    {
+      ...makeClip('span-vid', 12),
+      id: 'span-vid',
+      kind: 'video',
+      url: 'blob:span',
+      fileName: 'span.mp4',
+      startSec: 0,
+      sourceStartSec: 5,
+      videoDuration: 10,
+      transitionOut: 'crossfade',
+      transitionDurationSec: 0.4,
+    },
+  ];
+  const resSpan = planSectionRegeneration(spanning, binItems, beatGrid, [], 0, 4, 8, cfg, { hasAudio: true });
+  const head = resSpan.preservedClips.find((c) => c.id === 'span-vid');
+  const tail = resSpan.preservedClips.find((c) => c.id === 'span-vid-tail');
+  assert.ok(head);
+  assert.ok(tail);
+  assert.equal(head.startSec, 0);
+  assert.ok(Math.abs(head.durationSec - 4) < 0.01);
+  assert.equal(head.transitionOut, 'cut');
+  assert.equal(head.transitionDurationSec, 0);
+  assert.ok(Math.abs((tail.startSec ?? 0) - 8) < 0.01);
+  assert.ok(Math.abs(tail.durationSec - 4) < 0.01);
+  // (5 + 8) % 10 === 3
+  assert.ok(Math.abs((tail.sourceStartSec ?? 0) - 3) < 0.01);
+  assert.equal(tail.videoElement, undefined);
+});
+
+test('moveManualClipGroup preserves internal spacing for non-contiguous multi-selected clips', () => {
+  const beats = Array.from({ length: 41 }, (_, i) => i * 0.5);
+  const items: VisualMediaState[] = [
+    { ...makeClip('a', 2), id: 'a', startSec: 0 },
+    { ...makeClip('b', 2), id: 'b', startSec: 4 },
+    { ...makeClip('c', 2), id: 'c', startSec: 14 },
+  ];
+  const moved = moveManualClipGroup(items, ['a', 'b'], 2.0, 18, beats, true);
+  const ma = moved.find((c) => c.id === 'a')!;
+  const mb = moved.find((c) => c.id === 'b')!;
+  const mc = moved.find((c) => c.id === 'c')!;
+  assert.equal(ma.startSec, 2);
+  assert.equal(mb.startSec, 6);
+  assert.equal(mb.startSec! - (ma.startSec! + ma.durationSec), 2);
+  assert.equal(mc.startSec, 14);
+});
+
+test('generateAutoClipPlan tightens slide and wipe_right transitions before sub-second clips', () => {
+  const binItems: MediaBinItem[] = Array.from({ length: 6 }, (_, i) => ({
+    id: `p-${i}`,
+    kind: 'image' as const,
+    fileName: `p${i}.jpg`,
+    url: `blob:p${i}`,
+    width: 1920,
+    height: 1080,
+    defaultDurationSec: 2,
+  }));
+  const beatGrid = {
+    bpm: 140,
+    exactBpm: 140,
+    beatSec: 60 / 140,
+    beats: Array.from({ length: 30 }, (_, i) => i * (60 / 140)),
+    downbeatOffset: 0,
+  };
+  const plan = generateAutoClipPlan(binItems, beatGrid, [], 0, 10, {
+    rhythm: 'beats_1',
+    transitionStyle: 'punchy',
+    minClipSec: 0.4,
+    maxClipSec: 1.6,
+    strictSingleUse: false,
+    variationSeed: 7,
+    hasAudio: true,
+  });
+  assert.ok(plan.length >= 2);
+  for (let i = 0; i < plan.length - 1; i++) {
+    const cur = plan[i];
+    const nxt = plan[i + 1];
+    if (cur.durationSec < 1.05 || nxt.durationSec < 1.05) {
+      assert.notEqual(cur.transitionOut, 'slide');
+      assert.notEqual(cur.transitionOut, 'wipe_right');
+    }
+  }
+});
+
 
 

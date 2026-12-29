@@ -162,6 +162,7 @@ export function useAutoEditing({
       }
 
       const excludeUsedUrls = new Set<string>();
+      const excludeUsedContentKeys = new Set<string>();
       const excludeVideoRangesByUrl = new Map<string, Array<[number, number]>>();
       const preferAvoidUrls = new Set<string>();
       const preferAvoidVideoRangesByUrl = new Map<string, Array<[number, number]>>();
@@ -170,12 +171,15 @@ export function useAutoEditing({
       if (isAppend) {
         const prevIntervals = getNormalizedManualClipIntervals(normalizedPrev);
         startOffsetSec =
-          prevIntervals.length > 0 ? prevIntervals[prevIntervals.length - 1].endSec : 0;
+          prevIntervals.length > 0
+            ? Math.max(...prevIntervals.map((iv) => iv.endSec))
+            : 0;
         if (aud && startOffsetSec >= bounds.clipDuration - 0.45) {
           showError(tFor(langRef.current).errTimelineFullMusic);
           return;
         }
         for (const c of normalizedPrev) {
+          excludeUsedContentKeys.add(getMediaContentSignature(c));
           if (!c.url) continue;
           if (c.kind === 'image') {
             excludeUsedUrls.add(c.url);
@@ -272,6 +276,12 @@ export function useAutoEditing({
             shuffleOrder: effectiveSyncCfg.shuffleOrder,
             excludeEdgeSec: effectiveSyncCfg.excludeEdgeSec ?? 5,
             excludeUsedUrls: isAppend ? excludeUsedUrls : undefined,
+            excludeUsedContentKeys:
+              isAppend &&
+              !effectiveSyncCfg.allowReuseWhenExhausted &&
+              !effectiveSyncCfg.allowVideoSliceOnce
+                ? excludeUsedContentKeys
+                : undefined,
             excludeVideoRangesByUrl: isAppend ? excludeVideoRangesByUrl : undefined,
             preferAvoidUrls: !isAppend ? preferAvoidUrls : undefined,
             preferAvoidVideoRangesByUrl: !isAppend ? preferAvoidVideoRangesByUrl : undefined,
@@ -834,7 +844,19 @@ export function useAutoEditing({
         }
       }
 
-      const merged: VisualMediaState[] = [...res.preservedClips, ...built].sort(
+      const hydratedPreserved = res.preservedClips.map((clip) => {
+        if (clip.kind === 'video' && !clip.videoElement && clip.url) {
+          const vid = document.createElement('video');
+          vid.muted = true;
+          vid.loop = true;
+          vid.playsInline = true;
+          vid.preload = 'metadata';
+          vid.src = clip.url;
+          return { ...clip, videoElement: vid };
+        }
+        return clip;
+      });
+      const merged: VisualMediaState[] = [...hydratedPreserved, ...built].sort(
         (a, b) => (a.startSec ?? 0) - (b.startSec ?? 0)
       );
       mediaItemsRef.current = merged;

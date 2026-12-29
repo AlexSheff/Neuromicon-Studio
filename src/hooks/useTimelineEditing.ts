@@ -386,18 +386,29 @@ export function useTimelineEditing({
         : 3600;
       const stretchMode = cfg.timelineStretchMode ?? 'push';
       setMediaItems((prev) => {
+        const intervals = getNormalizedManualClipIntervals(prev);
+        const targetIdx = intervals.findIndex((iv) => iv.id === clipId);
+        const prevClipEnd =
+          stretchMode !== 'overlap' && targetIdx > 0 ? intervals[targetIdx - 1].endSec : 0;
+        const rawStart = Number(nextStartSec.toFixed(2));
         const clampedStart = Math.max(
+          prevClipEnd,
           0,
-          Math.min(hasAud ? Math.max(0, maxTimeline - 0.4) : 3600, Number(nextStartSec.toFixed(2)))
+          Math.min(hasAud ? Math.max(0, maxTimeline - 0.4) : 3600, rawStart)
         );
+        const fixedEnd =
+          targetIdx >= 0 ? intervals[targetIdx].endSec : clampedStart + Number(nextDurSec.toFixed(2));
         const clampedDur = Math.max(
           0.4,
           Math.min(
             hasAud ? Math.max(0.4, maxTimeline - clampedStart) : 600,
-            Number(nextDurSec.toFixed(2))
+            stretchMode !== 'overlap' && targetIdx >= 0
+              ? Number((fixedEnd - clampedStart).toFixed(2))
+              : Number(nextDurSec.toFixed(2))
           )
         );
         const targetEnd = Number((clampedStart + clampedDur).toFixed(2));
+        const byId = new Map(intervals.map((iv) => [iv.id, iv]));
         return prev
           .map((m) => {
             if (m.id === clipId) {
@@ -412,8 +423,9 @@ export function useTimelineEditing({
               };
             }
             if (stretchMode === 'overlap') {
-              const mStart = Math.max(0, m.startSec ?? 0);
-              const mEnd = mStart + Math.max(0.4, m.durationSec || 4);
+              const iv = byId.get(m.id);
+              const mStart = iv ? iv.startSec : Math.max(0, m.startSec ?? 0);
+              const mEnd = iv ? iv.endSec : mStart + Math.max(0.4, m.durationSec || 4);
               if (mStart >= clampedStart - 0.005 && mEnd <= targetEnd + 0.01) {
                 return null;
               }
@@ -421,6 +433,25 @@ export function useTimelineEditing({
                 const remDur = Number((clampedStart - mStart).toFixed(2));
                 if (remDur < 0.4) return null;
                 return { ...m, durationSec: remDur };
+              }
+              if (mStart >= clampedStart && mStart < targetEnd - 0.01 && mEnd > targetEnd + 0.01) {
+                const remDur = Number((mEnd - targetEnd).toFixed(2));
+                if (remDur < 0.4) return null;
+                const sourceShift = targetEnd - mStart;
+                return {
+                  ...m,
+                  startSec: targetEnd,
+                  durationSec: remDur,
+                  sourceStartSec:
+                    m.kind === 'video'
+                      ? Number(
+                          Math.max(
+                            0,
+                            (m.sourceStartSec || 0) + sourceShift * Math.max(0.25, m.playbackRate || 1)
+                          ).toFixed(2)
+                        )
+                      : m.sourceStartSec,
+                };
               }
             }
             return m;
@@ -455,7 +486,9 @@ export function useTimelineEditing({
       if (modifiers?.shiftKey && selectedClipIdRef.current) {
         const ordered =
           configRef.current.slideshowMode === 'manual'
-            ? [...mediaItemsRef.current].sort((a, b) => (a.startSec ?? 0) - (b.startSec ?? 0))
+            ? getNormalizedManualClipIntervals(mediaItemsRef.current).map(
+                (iv) => mediaItemsRef.current[iv.clipIndex]
+              )
             : mediaItemsRef.current;
         const idxA = ordered.findIndex((c) => c.id === selectedClipIdRef.current);
         const idxB = ordered.findIndex((c) => c.id === id);
@@ -557,6 +590,7 @@ export function useTimelineEditing({
       }
       setMediaItems(next);
       setSelectedClipId(newId);
+      setSelectedClipIds([newId]);
       setSelectedFxId(null);
     },
     [
@@ -568,6 +602,7 @@ export function useTimelineEditing({
       pushImmediateHistory,
       setMediaItems,
       setSelectedClipId,
+      setSelectedClipIds,
       setSelectedFxId,
     ]
   );
@@ -735,7 +770,9 @@ export function useTimelineEditing({
       const next = [...baseList, ...additions];
       setMediaItems(next);
       if (additions.length > 0) {
-        setSelectedClipId(additions[additions.length - 1].id);
+        const lastNewId = additions[additions.length - 1].id;
+        setSelectedClipId(lastNewId);
+        setSelectedClipIds([lastNewId]);
       }
       if (cfg.slideshowMode !== 'custom_durations') {
         setConfig((prev) => ({ ...prev, slideshowMode: 'custom_durations' }));
@@ -752,6 +789,7 @@ export function useTimelineEditing({
       setConfig,
       setMediaItems,
       setSelectedClipId,
+      setSelectedClipIds,
     ]
   );
 
@@ -838,8 +876,8 @@ export function useTimelineEditing({
     );
     if (segments.length === 0) return;
 
-    let segIndex = segments.findIndex((s) => localTime >= s.startSec && localTime < s.endSec);
-    if (segIndex === -1) segIndex = segments.length - 1;
+    const segIndex = segments.findIndex((s) => localTime >= s.startSec && localTime < s.endSec);
+    if (segIndex === -1) return;
     const seg = segments[segIndex];
     const targetClip = items[seg.clipIndex];
     if (!targetClip) return;
@@ -856,7 +894,7 @@ export function useTimelineEditing({
     const workingItems = [...baseItems];
     let targetReplaceIndex = seg.clipIndex;
 
-    if (segIndex >= items.length) {
+    if (seg.isLoopRepeat) {
       // Playhead is inside a loop repeat: materialize repeated segments up to segIndex first
       for (let i = items.length; i <= segIndex; i++) {
         const repSeg = segments[i];
@@ -886,10 +924,41 @@ export function useTimelineEditing({
     const newId = createItemId();
     const secondVideo = cloneClipVideoElement(sourceForSplit);
 
+    // Split Ken Burns keyframes smoothly at the splice ratio so motion stays continuous across the cut
+    const baseTransform = sourceForSplit.transform || DEFAULT_CLIP_TRANSFORM;
+    const splitRatio = Math.max(0, Math.min(1, firstDur / Math.max(0.1, segDur)));
+    const lerpVal = (start: number, end: number) =>
+      Number((start + (end - start) * splitRatio).toFixed(3));
+    const endScale = baseTransform.endScale ?? baseTransform.scale;
+    const endOffsetX = baseTransform.endOffsetX ?? baseTransform.offsetX;
+    const endOffsetY = baseTransform.endOffsetY ?? baseTransform.offsetY;
+    const midScale = lerpVal(baseTransform.scale, endScale);
+    const midOffsetX = lerpVal(baseTransform.offsetX, endOffsetX);
+    const midOffsetY = lerpVal(baseTransform.offsetY, endOffsetY);
+
+    let secondSourceStart = sourceForSplit.sourceStartSec;
+    if (sourceForSplit.kind === 'video') {
+      const rate = Math.max(0.25, sourceForSplit.playbackRate || 1);
+      const rawNextStart = (sourceForSplit.sourceStartSec || 0) + firstDur * rate;
+      const vDur = sourceForSplit.videoDuration || 0;
+      secondSourceStart = Number(
+        (vDur > 0.2 ? rawNextStart % vDur : rawNextStart).toFixed(2)
+      );
+    }
+
     const firstClip: VisualMediaState = {
       ...sourceForSplit,
       startSec: Number(seg.startSec.toFixed(2)),
       durationSec: firstDur,
+      // Splitting a continuous shot must place a hard cut at the seam rather than duplicating its outgoing fade
+      transitionOut: 'cut',
+      transitionDurationSec: 0,
+      transform: {
+        ...baseTransform,
+        endScale: midScale,
+        endOffsetX: midOffsetX,
+        endOffsetY: midOffsetY,
+      },
       generatorParams: sourceForSplit.generatorParams ? { ...sourceForSplit.generatorParams } : undefined,
       overlayEffect: sourceForSplit.overlayEffect
         ? {
@@ -903,14 +972,17 @@ export function useTimelineEditing({
       id: newId,
       startSec: Number((seg.startSec + firstDur).toFixed(2)),
       durationSec: secondDur,
-      sourceStartSec:
-        sourceForSplit.kind === 'video'
-          ? Number(
-              (sourceForSplit.sourceStartSec + firstDur * (sourceForSplit.playbackRate || 1)).toFixed(2)
-            )
-          : sourceForSplit.sourceStartSec,
+      sourceStartSec: secondSourceStart,
       videoElement: secondVideo,
-      transform: { ...(sourceForSplit.transform || DEFAULT_CLIP_TRANSFORM) },
+      transform: {
+        ...baseTransform,
+        scale: midScale,
+        offsetX: midOffsetX,
+        offsetY: midOffsetY,
+        endScale,
+        endOffsetX,
+        endOffsetY,
+      },
       generatorParams: sourceForSplit.generatorParams ? { ...sourceForSplit.generatorParams } : undefined,
       overlayEffect: sourceForSplit.overlayEffect
         ? {

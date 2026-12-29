@@ -702,11 +702,26 @@ export function moveManualClipGroup(
           );
         }
       }
-      let gCursor = Number(nextStart.toFixed(2));
+      const origStart = groupIntervals[0].startSec;
+      const origEnd = Math.max(...groupIntervals.map((giv) => giv.endSec));
+      const origSpan = Number((origEnd - origStart).toFixed(2));
+      const fitsRigidSpan =
+        origSpan <= containingWindow.maxStart + groupTotalDur - containingWindow.minStart + 0.01 &&
+        otherIntervals.every(
+          (o) => nextStart + origSpan <= o.startSec + 0.005 || nextStart >= o.endSec - 0.005
+        );
       const groupStartMap = new Map<string, number>();
-      for (const giv of groupIntervals) {
-        groupStartMap.set(giv.id, gCursor);
-        gCursor = Number((gCursor + giv.durationSec).toFixed(2));
+      if (fitsRigidSpan) {
+        for (const giv of groupIntervals) {
+          const offset = giv.startSec - origStart;
+          groupStartMap.set(giv.id, Number((nextStart + offset).toFixed(2)));
+        }
+      } else {
+        let gCursor = Number(nextStart.toFixed(2));
+        for (const giv of groupIntervals) {
+          groupStartMap.set(giv.id, gCursor);
+          gCursor = Number((gCursor + giv.durationSec).toFixed(2));
+        }
       }
       return mediaItems
         .map((m) => {
