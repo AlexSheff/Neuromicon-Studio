@@ -1,9 +1,9 @@
 import { MediaVisualAnalysis, VideoMotionSegment } from '../types/studio';
 
-const IMG_ANALYSIS_SIZE = 32;
+const IMG_ANALYSIS_SIZE = 64;
 const VID_ANALYSIS_W = 96;
 const VID_ANALYSIS_H = 54;
-const DEFAULT_VIDEO_SAMPLES = 7;
+const DEFAULT_VIDEO_SAMPLES = 12;
 
 export interface FrameVisualMetrics {
   brightness: number; // 0..1
@@ -12,6 +12,10 @@ export interface FrameVisualMetrics {
   dominantHue: number; // 0..360
   sharpness: number; // 0..1
   isFlatOrBlack: boolean;
+  isBlurry: boolean;
+  warmth: number; // -1..1
+  colorfulness: number; // 0..1
+  qualityScore: number; // 0..1
   aHash64: string; // 16-char lowercase hex
 }
 
@@ -52,6 +56,12 @@ export function computeVisualMetricsFromRgba(
 
   let sumLuma = 0;
   let sumSat = 0;
+  let sumRg = 0;
+  let sumRgSq = 0;
+  let sumYb = 0;
+  let sumYbSq = 0;
+  let sumWarmth = 0;
+  let clippedPixels = 0;
 
   for (let i = 0; i < totalPixels; i++) {
     const p = i * 4;
@@ -61,6 +71,15 @@ export function computeVisualMetricsFromRgba(
     const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     luma[i] = y;
     sumLuma += y;
+    if (y < 0.04 || y > 0.96) clippedPixels++;
+
+    const rg = r - g;
+    const yb = 0.5 * (r + g) - b;
+    sumRg += rg;
+    sumRgSq += rg * rg;
+    sumYb += yb;
+    sumYbSq += yb * yb;
+    sumWarmth += (r - b) * (0.35 + 0.65 * Math.min(1, y * 1.4));
 
     const { hue, sat } = rgbToHueSat(r, g, b);
     sumSat += sat;
@@ -72,6 +91,13 @@ export function computeVisualMetricsFromRgba(
 
   const meanLuma = sumLuma / totalPixels;
   const meanSat = sumSat / totalPixels;
+  const meanRg = sumRg / totalPixels;
+  const meanYb = sumYb / totalPixels;
+  const stdRg = Math.sqrt(Math.max(0, sumRgSq / totalPixels - meanRg * meanRg));
+  const stdYb = Math.sqrt(Math.max(0, sumYbSq / totalPixels - meanYb * meanYb));
+  const colorfulness = clamp01((Math.hypot(stdRg, stdYb) + 0.3 * Math.hypot(meanRg, meanYb)) * 2.2);
+  const warmth = Number(Math.max(-1, Math.min(1, (sumWarmth / totalPixels) * 2.4)).toFixed(3));
+  const clippedRatio = clippedPixels / totalPixels;
 
   let varSum = 0;
   for (let i = 0; i < totalPixels; i++) {
@@ -144,6 +170,12 @@ export function computeVisualMetricsFromRgba(
   }
 
   const isFlatOrBlack = meanLuma < 0.05 || stdLuma < 0.02;
+  const isBlurry = !isFlatOrBlack && sharpness < 0.14;
+  // Balanced exposure peaks around midtones (0.28..0.72), penalized by heavy highlight/shadow clipping
+  const exposureScore = clamp01(1 - Math.abs(meanLuma - 0.48) * 1.4 - clippedRatio * 0.65);
+  const qualityScore = isFlatOrBlack
+    ? 0.05
+    : clamp01(exposureScore * 0.34 + sharpness * 0.36 + contrast * 0.2 + colorfulness * 0.1);
 
   return {
     brightness: Number(clamp01(meanLuma).toFixed(3)),
@@ -152,6 +184,10 @@ export function computeVisualMetricsFromRgba(
     dominantHue: Math.round(dominantHue),
     sharpness: Number(sharpness.toFixed(3)),
     isFlatOrBlack,
+    isBlurry,
+    warmth,
+    colorfulness: Number(colorfulness.toFixed(3)),
+    qualityScore: Number(qualityScore.toFixed(3)),
     aHash64: hex,
   };
 }
@@ -301,7 +337,10 @@ export async function analyzeVideoUrl(
   const start = Math.max(0, Math.min(safeDur - 0.1, sampleRange?.[0] ?? 0));
   const end = Math.max(start + 0.1, Math.min(safeDur, sampleRange?.[1] ?? safeDur));
   const span = end - start;
-  const count = Math.max(3, Math.min(DEFAULT_VIDEO_SAMPLES, Math.round(span < 4 ? 4 : span < 12 ? 6 : 8)));
+  const count = Math.max(
+    4,
+    Math.min(DEFAULT_VIDEO_SAMPLES, Math.round(span < 5 ? 4 : span < 12 ? 6 : span < 24 ? 9 : 12))
+  );
 
   const video = document.createElement('video');
   video.muted = true;
@@ -377,6 +416,9 @@ export async function analyzeVideoUrl(
     const contrast = Number(avg((m) => m.contrast).toFixed(3));
     const saturation = Number(avg((m) => m.saturation).toFixed(3));
     const sharpness = Number(avg((m) => m.sharpness).toFixed(3));
+    const warmth = Number(avg((m) => m.warmth).toFixed(3));
+    const colorfulness = Number(avg((m) => m.colorfulness).toFixed(3));
+    const qualityScore = Number(avg((m) => m.qualityScore).toFixed(3));
     const motionEnergy =
       frameDeltas.length > 0
         ? Number((frameDeltas.reduce((s, d) => s + d, 0) / frameDeltas.length).toFixed(3))
@@ -386,7 +428,8 @@ export async function analyzeVideoUrl(
     const rep =
       frameMetrics
         .filter((m) => !m.isFlatOrBlack)
-        .sort((a, b) => b.sharpness - a.sharpness)[0] ?? frameMetrics[Math.floor(frameMetrics.length / 2)];
+        .sort((a, b) => b.qualityScore - a.qualityScore || b.sharpness - a.sharpness)[0] ??
+      frameMetrics[Math.floor(frameMetrics.length / 2)];
 
     const segments: VideoMotionSegment[] = [];
     const segLen = span / frameMetrics.length;
@@ -396,12 +439,17 @@ export async function analyzeVideoUrl(
         i > 0 && i - 1 < frameDeltas.length
           ? frameDeltas[i - 1]
           : frameDeltas[0] ?? 0;
+      const hashJump =
+        i > 0 ? hammingDistanceHex64(frameMetrics[i - 1].aHash64, m.aHash64) : 0;
+      const isSceneCut = i > 0 && (hashJump >= 22 || (deltaHere >= 0.72 && hashJump >= 14));
       segments.push({
         startSec: Number((start + i * segLen).toFixed(2)),
         endSec: Number((start + (i + 1) * segLen).toFixed(2)),
         motionEnergy: deltaHere,
         brightness: m.brightness,
+        sharpness: m.sharpness,
         isFlatOrBlack: m.isFlatOrBlack,
+        isSceneCut,
       });
     }
 
@@ -414,6 +462,10 @@ export async function analyzeVideoUrl(
       sharpness,
       motionEnergy,
       isFlatOrBlack: frameMetrics.every((m) => m.isFlatOrBlack),
+      isBlurry: frameMetrics.every((m) => m.isBlurry),
+      warmth,
+      colorfulness,
+      qualityScore,
       aHash64: rep.aHash64,
       segments,
     };
@@ -451,7 +503,9 @@ export function pickBestSourceStartFromAnalysis(
     const candidateStart = Math.max(rangeStart, Math.min(maxStart, overlapStart));
     const energyMatch = 1 - Math.abs(seg.motionEnergy - clamp01(targetEnergy));
     const flatPenalty = seg.isFlatOrBlack ? -1.5 : 0;
-    const score = energyMatch + flatPenalty + seg.brightness * 0.1;
+    const cutPenalty = seg.isSceneCut ? -0.35 : 0;
+    const sharpBonus = (seg.sharpness ?? 0.5) * 0.28;
+    const score = energyMatch + flatPenalty + cutPenalty + sharpBonus + seg.brightness * 0.08;
     if (score > bestScore) {
       bestScore = score;
       bestStart = candidateStart;

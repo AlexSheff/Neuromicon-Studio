@@ -5471,6 +5471,110 @@ test('analyzeMusicalStructure and generateAutoClipPlan distinguish lyrical theme
   );
 });
 
+test('chronological music video rotates fresh unseen photos across regenerations without repeats and defers burst near-duplicates', () => {
+  const baseMs = Date.UTC(2026, 0, 1, 10, 0, 0);
+  // 180 dated photos with well-separated 64-bit hashes; items 1, 2, 3 share the exact same hash (burst twins)
+  const makeHash = (idx: number): string => {
+    let h1 = Math.imul(idx + 1, 0x9e3779b1) >>> 0;
+    let h2 = Math.imul(idx + 17, 0x85ebca6b) >>> 0;
+    h1 ^= h1 >>> 13;
+    h2 ^= h2 >>> 15;
+    h1 = Math.imul(h1, 0xc2b2ae35) >>> 0;
+    h2 = Math.imul(h2, 0x27d4eb2f) >>> 0;
+    return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+  };
+  const bin: MediaBinItem[] = Array.from({ length: 180 }, (_, i) => ({
+    id: `p-${i}`,
+    kind: 'image',
+    fileName: `IMG_20260101_${String(i).padStart(4, '0')}.jpg`,
+    url: `blob:p-${i}`,
+    width: 1920,
+    height: 1080,
+    createdAtMs: baseMs + i * 60_000,
+    defaultDurationSec: 4,
+    visualAnalysis: {
+      analyzedAt: baseMs,
+      brightness: 0.5,
+      contrast: 0.55,
+      saturation: 0.45,
+      dominantHue: (i * 17) % 360,
+      sharpness: 0.6,
+      motionEnergy: 0,
+      isFlatOrBlack: false,
+      isBlurry: false,
+      qualityScore: 0.72,
+      aHash64: i === 2 || i === 3 ? 'ff00ff00aa55aa55' : i === 1 ? 'ff00ff00aa55aa55' : makeHash(i),
+    },
+  }));
 
+  const beats = Array.from({ length: 180 }, (_, i) => Number((i * 0.5).toFixed(3)));
+  const beatGrid = { bpm: 120, beatSec: 0.5, beats, downbeatOffset: 0 };
 
+  const take1 = generateAutoClipPlan(bin, beatGrid, [], 0, 90, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    shuffleOrder: false,
+    sourceOrder: 'date_asc',
+    fillToTargetEnd: true,
+    strictSingleUse: true,
+    hasAudio: true,
+    variationSeed: 1,
+  });
+  assert.ok(take1.length >= 25);
+  const take1Ids = take1.map((p) => p.binItemId);
+  const take1Urls = new Set(take1Ids.map((id) => `blob:${id}`));
+  assert.equal(new Set(take1Ids).size, take1Ids.length, 'Take 1 must have zero duplicates');
+  // Burst twins p-2 and p-3 should be deferred behind visually distinct shots
+  assert.ok(take1Ids.includes('p-1'));
+  assert.ok(!take1Ids.includes('p-2') && !take1Ids.includes('p-3'), 'Burst twins should be deferred in Take 1');
+  // Ascending chronological order preserved across placed items
+  for (let i = 1; i < take1Ids.length; i++) {
+    const prevIdx = Number(take1Ids[i - 1].slice(2));
+    const curIdx = Number(take1Ids[i].slice(2));
+    assert.ok(curIdx > prevIdx, `Expected ascending chronological order at ${i}: ${prevIdx} -> ${curIdx}`);
+  }
 
+  const take2 = generateAutoClipPlan(bin, beatGrid, [], 0, 90, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    shuffleOrder: false,
+    sourceOrder: 'date_asc',
+    fillToTargetEnd: true,
+    strictSingleUse: true,
+    preferAvoidUrls: take1Urls,
+    hasAudio: true,
+    variationSeed: 2,
+  });
+  const take2Ids = take2.map((p) => p.binItemId);
+  assert.ok(take2Ids.length >= 25);
+  assert.equal(new Set(take2Ids).size, take2Ids.length, 'Take 2 must have zero within-take duplicates');
+  const overlap = take2Ids.filter((id) => take1Urls.has(`blob:${id}`));
+  assert.equal(overlap.length, 0, `Expected zero repeats between Take 1 and Take 2, got ${overlap.join(', ')}`);
+});
+
+test('visual metrics compute warmth, colorfulness, qualityScore, isBlurry and structure computes harmonicTension, dynamicContrast, tempoStability', () => {
+  const w = 16;
+  const h = 16;
+  const warmRgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      const checker = (Math.floor(x / 2) + Math.floor(y / 2)) % 2 === 0 ? 1 : 0.25;
+      warmRgba[p] = Math.round(230 * checker);
+      warmRgba[p + 1] = Math.round(145 * checker);
+      warmRgba[p + 2] = Math.round(55 * checker);
+      warmRgba[p + 3] = 255;
+    }
+  }
+  const metrics = computeVisualMetricsFromRgba(warmRgba, w, h);
+  assert.ok(metrics.warmth > 0.2, `Expected positive warmth for orange/amber frame, got ${metrics.warmth}`);
+  assert.ok(metrics.colorfulness > 0.2, `Expected colorfulness > 0.2, got ${metrics.colorfulness}`);
+  assert.ok(metrics.qualityScore > 0.3, `Expected healthy qualityScore, got ${metrics.qualityScore}`);
+  assert.equal(metrics.isBlurry, false);
+
+  const beats = Array.from({ length: 64 }, (_, i) => Number((i * 0.5).toFixed(3)));
+  const st = analyzeMusicalStructure(beats, 0, 32);
+  assert.equal(st.harmonicTension?.length, beats.length);
+  assert.ok((st.dynamicContrast ?? 0) >= 0 && (st.dynamicContrast ?? 0) <= 1);
+  assert.ok((st.tempoStability ?? 0) > 0.9, `Expected high tempoStability on exact 0.5s grid, got ${st.tempoStability}`);
+});

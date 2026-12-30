@@ -11,6 +11,7 @@ import {
   createSeededRng,
 } from './autoClipPresets';
 import { compareMediaByCreatedDate } from './mediaDate';
+import { hammingDistanceHex64 } from './mediaVisualAnalyzer';
 import { resolveSafeVideoSourceRange } from './timelineGeometry';
 import { subtractUsedIntervals, TrackBeatGrid } from './audioStructure';
 import {
@@ -491,17 +492,86 @@ export function generateAutoClipPlan(
     return false;
   };
 
+  const isFreshRelativeToPriorTakes = (entry: PoolAsset, dur: number): boolean => {
+    if (entry.kind === 'image') return !softExcludedImgKeys.has(entry.contentKey);
+    const priorSoft = softExcludedRangesByKey.get(entry.contentKey);
+    if (!priorSoft || priorSoft.length === 0) return true;
+    const mediaNeed = Math.min(dur * entry.rate, Math.max(0.4, entry.initEnd - entry.initStart));
+    const unseen = subtractUsedIntervals(
+      [entry.initStart, entry.initEnd],
+      [
+        ...(usedSlicesByKey.get(entry.contentKey) ?? []).map(
+          ([us, ue]): [number, number] => [Math.max(entry.initStart, us - slicePad), ue + slicePad]
+        ),
+        ...(excludedRangesByKey.get(entry.contentKey) ?? []),
+        ...priorSoft,
+      ],
+      minSliceKeep
+    );
+    return unseen.some(([rs, re]) => re - rs >= mediaNeed - 0.01);
+  };
+
+  /**
+   * Preserves strict chronological ordering within each tier while:
+   * 1) Placing files/slices NOT shown in prior takes before already-shown ones (zero repeats across takes until exhausted).
+   * 2) Deferring flat/black, blurry, or near-duplicate burst images behind visually distinct ones inside a take.
+   */
+  const orderChronoFreshAndDistinct = <T extends PoolAsset>(stream: T[], minDur: number): T[] => {
+    if (stream.length <= 1) return stream;
+    const hasSoft = softExcludedImgKeys.size > 0 || softExcludedRangesByKey.size > 0;
+    const fresh: T[] = [];
+    const prior: T[] = [];
+    for (const item of stream) {
+      if (!hasSoft || isFreshRelativeToPriorTakes(item, minDur)) {
+        fresh.push(item);
+      } else {
+        prior.push(item);
+      }
+    }
+    const splitDistinct = (list: T[]): T[] => {
+      if (list.length < 8) return list;
+      const tier0: T[] = [];
+      const tier1: T[] = [];
+      const keptImageHashes: string[] = [];
+      for (const item of list) {
+        const va = item.binItem.visualAnalysis;
+        if (!va) {
+          tier0.push(item);
+          continue;
+        }
+        if (va.isFlatOrBlack || va.isBlurry) {
+          tier1.push(item);
+          continue;
+        }
+        if (item.kind === 'image' && va.aHash64 && va.aHash64.length === 16) {
+          const isBurstDup = keptImageHashes.some((h) => hammingDistanceHex64(h, va.aHash64) <= 6);
+          if (isBurstDup) {
+            tier1.push(item);
+            continue;
+          }
+          keptImageHashes.push(va.aHash64);
+        }
+        tier0.push(item);
+      }
+      return tier1.length > 0 ? [...tier0, ...tier1] : tier0;
+    };
+    return [...splitDistinct(fresh), ...splitDistinct(prior)];
+  };
+
   if (!shouldShuffle) {
     // Chronological library/date ordering mapped onto musical intervals.
     // - mode === 'sequential': strict single-stream order across all media items.
     // - mode !== 'sequential' (e.g. chronological auto_rhythm music video):
     //   two independent chronological cursors (videos, photos) so each slot picks
     //   the best media type for the melody while preserving date order within each stream.
+    const chronoVideos = orderChronoFreshAndDistinct(poolVideos, minClipBound);
+    const chronoImages = orderChronoFreshAndDistinct(poolImages, 0.4);
+    const chronoPool = orderChronoFreshAndDistinct(pool, minClipBound);
     const placements: AutoBeatSlicePlacement[] = [];
     let sIdx = 0;
     let lastContentKey: string | null = null;
     let splitGuard = 0;
-    const uniqueKeyCount = new Set(pool.map((e) => e.contentKey)).size;
+    const uniqueKeyCount = new Set(chronoPool.map((e) => e.contentKey)).size;
     const maxSeqSplits = Math.max(1200, workingSlots.length * 4);
     const fineSeqFloor = Math.max(0.32, Math.min(splitFloor, beatSec * 0.85));
 
@@ -562,18 +632,18 @@ export function generateAutoClipPlan(
 
         const tryPickVideo = (preferTrimmed: boolean, respectNoAdj: boolean): StreamPick | null => {
           const vIdx = findInStream(
-            poolVideos,
+            chronoVideos,
             nextVidIdx,
             slot.dur,
             preferTrimmed,
             respectNoAdj,
             !uniqueVideoSourceOnly
           );
-          return vIdx >= 0 ? { asset: poolVideos[vIdx], stream: 'video', idx: vIdx } : null;
+          return vIdx >= 0 ? { asset: chronoVideos[vIdx], stream: 'video', idx: vIdx } : null;
         };
         const tryPickImage = (respectNoAdj: boolean): StreamPick | null => {
-          const iIdx = findInStream(poolImages, nextImgIdx, slot.dur, true, respectNoAdj, false);
-          return iIdx >= 0 ? { asset: poolImages[iIdx], stream: 'image', idx: iIdx } : null;
+          const iIdx = findInStream(chronoImages, nextImgIdx, slot.dur, true, respectNoAdj, false);
+          return iIdx >= 0 ? { asset: chronoImages[iIdx], stream: 'image', idx: iIdx } : null;
         };
 
         let pick: StreamPick | null = null;
@@ -592,7 +662,7 @@ export function generateAutoClipPlan(
           pick = tryPickVideo(true, true) ?? tryPickVideo(false, true);
           if (!pick) {
             // If unused video remains in a smaller slice, split on beat before falling back to photo
-            if (hasAnyUnusedInStream(poolVideos, fineSeqFloor) && splitGuard < maxSeqSplits) {
+            if (hasAnyUnusedInStream(chronoVideos, fineSeqFloor) && splitGuard < maxSeqSplits) {
               const vPair = splitSlotAtBeat(slot, Math.min(splitFloor, fineSeqFloor));
               if (vPair) {
                 splitGuard++;
@@ -601,7 +671,7 @@ export function generateAutoClipPlan(
               }
             }
             // Only fall back to photo — split on beat first if the slot exceeds effectiveMaxPhotoSec
-            if (hasAnyUnusedInStream(poolImages, 0.4)) {
+            if (hasAnyUnusedInStream(chronoImages, 0.4)) {
               if (slot.dur > effectiveMaxPhotoSec + 0.05 && splitGuard < maxSeqSplits) {
                 const pPair = splitSlotAtBeat(slot, photoSplitFloor);
                 if (pPair) {
@@ -616,7 +686,7 @@ export function generateAutoClipPlan(
         }
 
         if (!pick) {
-          if (hasAnyUnusedInStream(poolVideos, fineSeqFloor) && splitGuard < maxSeqSplits) {
+          if (hasAnyUnusedInStream(chronoVideos, fineSeqFloor) && splitGuard < maxSeqSplits) {
             const finePair = splitSlotAtBeat(slot, fineSeqFloor);
             if (finePair) {
               splitGuard++;
@@ -630,7 +700,7 @@ export function generateAutoClipPlan(
               if (
                 slot.dur > effectiveMaxPhotoSec + 0.05 &&
                 splitGuard < maxSeqSplits &&
-                hasAnyUnusedInStream(poolImages, 0.4)
+                hasAnyUnusedInStream(chronoImages, 0.4)
               ) {
                 const pPair = splitSlotAtBeat(slot, photoSplitFloor);
                 if (pPair) {
@@ -679,8 +749,8 @@ export function generateAutoClipPlan(
               }
               return null;
             };
-            const fbStreamFirst = wantPhoto ? poolImages : poolVideos;
-            const fbStreamSecond = wantPhoto ? poolVideos : poolImages;
+            const fbStreamFirst = wantPhoto ? chronoImages : chronoVideos;
+            const fbStreamSecond = wantPhoto ? chronoVideos : chronoImages;
             const fbCursorFirst = wantPhoto ? nextImgIdx : nextVidIdx;
             const fbCursorSecond = wantPhoto ? nextVidIdx : nextImgIdx;
             let fbPick = pickFallback(fbStreamFirst, fbCursorFirst);
@@ -689,7 +759,7 @@ export function generateAutoClipPlan(
                 !wantPhoto &&
                 slot.dur > effectiveMaxPhotoSec + 0.05 &&
                 splitGuard < maxSeqSplits &&
-                poolImages.length > 0
+                chronoImages.length > 0
               ) {
                 const pPair = splitSlotAtBeat(slot, photoSplitFloor);
                 if (pPair) {
@@ -704,8 +774,8 @@ export function generateAutoClipPlan(
               // Last-resort balanced non-adjacent pick across whole pool (never spam pool[0])
               let bestIdx = 0;
               let bestScore = Infinity;
-              for (let off = 0; off < pool.length; off++) {
-                const cand = pool[off];
+              for (let off = 0; off < chronoPool.length; off++) {
+                const cand = chronoPool[off];
                 const adjPen = avoidAdjacentRepeat && uniqueKeyCount > 1 && cand.contentKey === lastContentKey ? 1000 : 0;
                 const uses = usageCountByKey.get(cand.contentKey) ?? 0;
                 const distPen = Math.max(0, 6 - getMinSlotDist(cand.contentKey, placements.length));
@@ -715,14 +785,14 @@ export function generateAutoClipPlan(
                   bestIdx = off;
                 }
               }
-              const fbAsset = pool[bestIdx];
-              const streamIdx = fbAsset.kind === 'video' ? poolVideos.indexOf(fbAsset) : poolImages.indexOf(fbAsset);
+              const fbAsset = chronoPool[bestIdx];
+              const streamIdx = fbAsset.kind === 'video' ? chronoVideos.indexOf(fbAsset) : chronoImages.indexOf(fbAsset);
               fbPick = { asset: fbAsset, stream: fbAsset.kind, idx: Math.max(0, streamIdx) };
             }
-            if (fbPick.stream === 'video' && poolVideos.length > 0) {
-              nextVidIdx = (fbPick.idx + 1) % poolVideos.length;
-            } else if (fbPick.stream === 'image' && poolImages.length > 0) {
-              nextImgIdx = (fbPick.idx + 1) % poolImages.length;
+            if (fbPick.stream === 'video' && chronoVideos.length > 0) {
+              nextVidIdx = (fbPick.idx + 1) % chronoVideos.length;
+            } else if (fbPick.stream === 'image' && chronoImages.length > 0) {
+              nextImgIdx = (fbPick.idx + 1) % chronoImages.length;
             }
             const { sourceStartSec, rate } = canAssetFitUnused(fbPick.asset, slot.dur, false, true)
               ? takeUnusedSlice(fbPick.asset, slot.dur, true, placements.length)
@@ -737,9 +807,9 @@ export function generateAutoClipPlan(
           }
         }
 
-        if (pick.stream === 'video' && poolVideos.length > 0) {
-          nextVidIdx = (pick.idx + 1) % poolVideos.length;
-        } else if (pick.stream === 'image' && poolImages.length > 0) {
+        if (pick.stream === 'video' && chronoVideos.length > 0) {
+          nextVidIdx = (pick.idx + 1) % chronoVideos.length;
+        } else if (pick.stream === 'image' && chronoImages.length > 0) {
           nextImgIdx = pick.idx + 1;
         }
         const { sourceStartSec, rate } = takeUnusedSlice(pick.asset, slot.dur, true, placements.length);
@@ -759,19 +829,19 @@ export function generateAutoClipPlan(
     while (sIdx < workingSlots.length && placements.length < maxSlots * 2) {
       const slot = workingSlots[sIdx];
       let matchedIdx = -1;
-      for (let off = 0; off < pool.length; off++) {
-        const idx = (seqPoolPointer + off) % pool.length;
-        if (avoidAdjacentRepeat && uniqueKeyCount > 1 && pool[idx].contentKey === lastContentKey) {
+      for (let off = 0; off < chronoPool.length; off++) {
+        const idx = (seqPoolPointer + off) % chronoPool.length;
+        if (avoidAdjacentRepeat && uniqueKeyCount > 1 && chronoPool[idx].contentKey === lastContentKey) {
           continue;
         }
-        if (canAssetFitUnused(pool[idx], slot.dur, true, true)) {
+        if (canAssetFitUnused(chronoPool[idx], slot.dur, true, true)) {
           matchedIdx = idx;
           break;
         }
       }
 
       if (matchedIdx < 0) {
-        const hasNonAdjUnused = pool.some(
+        const hasNonAdjUnused = chronoPool.some(
           (e) =>
             (!uniqueVideoSourceOnly || !excludedSourceKeys.has(e.contentKey)) &&
             (!uniqueVideoSourceOnly || (usageCountByKey.get(e.contentKey) ?? 0) === 0) &&
@@ -788,12 +858,12 @@ export function generateAutoClipPlan(
             continue;
           }
         }
-        for (let off = 0; off < pool.length; off++) {
-          const idx = (seqPoolPointer + off) % pool.length;
-          if (avoidAdjacentRepeat && uniqueKeyCount > 1 && pool[idx].contentKey === lastContentKey) {
+        for (let off = 0; off < chronoPool.length; off++) {
+          const idx = (seqPoolPointer + off) % chronoPool.length;
+          if (avoidAdjacentRepeat && uniqueKeyCount > 1 && chronoPool[idx].contentKey === lastContentKey) {
             continue;
           }
-          if (canAssetFitUnused(pool[idx], slot.dur, false, true)) {
+          if (canAssetFitUnused(chronoPool[idx], slot.dur, false, true)) {
             matchedIdx = idx;
             break;
           }
@@ -812,9 +882,9 @@ export function generateAutoClipPlan(
           }
         }
         if (!fillToTargetEnd || strictSingleUse) {
-          for (let off = 0; off < pool.length; off++) {
-            const idx = (seqPoolPointer + off) % pool.length;
-            if (canAssetFitUnused(pool[idx], slot.dur, true, true) || canAssetFitUnused(pool[idx], slot.dur, false, true)) {
+          for (let off = 0; off < chronoPool.length; off++) {
+            const idx = (seqPoolPointer + off) % chronoPool.length;
+            if (canAssetFitUnused(chronoPool[idx], slot.dur, true, true) || canAssetFitUnused(chronoPool[idx], slot.dur, false, true)) {
               matchedIdx = idx;
               break;
             }
@@ -826,9 +896,9 @@ export function generateAutoClipPlan(
         } else {
           let fbIdx = -1;
           for (const pt of [true, false]) {
-            for (let off = 0; off < pool.length; off++) {
-              const idx = (seqPoolPointer + off) % pool.length;
-              const cand = pool[idx];
+            for (let off = 0; off < chronoPool.length; off++) {
+              const idx = (seqPoolPointer + off) % chronoPool.length;
+              const cand = chronoPool[idx];
               if (avoidAdjacentRepeat && uniqueKeyCount > 1 && cand.contentKey === lastContentKey) {
                 continue;
               }
@@ -840,18 +910,18 @@ export function generateAutoClipPlan(
             if (fbIdx >= 0) break;
           }
           if (fbIdx < 0) {
-            for (let off = 0; off < pool.length; off++) {
-              const idx = (seqPoolPointer + off) % pool.length;
-              if (!avoidAdjacentRepeat || uniqueKeyCount <= 1 || pool[idx].contentKey !== lastContentKey) {
+            for (let off = 0; off < chronoPool.length; off++) {
+              const idx = (seqPoolPointer + off) % chronoPool.length;
+              if (!avoidAdjacentRepeat || uniqueKeyCount <= 1 || chronoPool[idx].contentKey !== lastContentKey) {
                 fbIdx = idx;
                 break;
               }
             }
           }
           if (fbIdx < 0) {
-            fbIdx = seqPoolPointer % pool.length;
+            fbIdx = seqPoolPointer % chronoPool.length;
           }
-          const chosen = pool[fbIdx];
+          const chosen = chronoPool[fbIdx];
           if (
             hasExplicitMaxPhotoSec &&
             chosen.kind === 'image' &&
@@ -865,7 +935,7 @@ export function generateAutoClipPlan(
               continue;
             }
           }
-          seqPoolPointer = (fbIdx + 1) % pool.length;
+          seqPoolPointer = (fbIdx + 1) % chronoPool.length;
           const { sourceStartSec, rate } = canAssetFitUnused(chosen, slot.dur, false, true)
             ? takeUnusedSlice(chosen, slot.dur, true, placements.length)
             : takeExhaustedFallbackSlice(chosen, slot.dur, true, placements.length);
@@ -876,7 +946,7 @@ export function generateAutoClipPlan(
         }
       }
 
-      const chosen = pool[matchedIdx];
+      const chosen = chronoPool[matchedIdx];
       if (
         hasExplicitMaxPhotoSec &&
         chosen.kind === 'image' &&
@@ -890,7 +960,7 @@ export function generateAutoClipPlan(
           continue;
         }
       }
-      seqPoolPointer = (matchedIdx + 1) % pool.length;
+      seqPoolPointer = (matchedIdx + 1) % chronoPool.length;
       const { sourceStartSec, rate } = takeUnusedSlice(chosen, slot.dur, true, placements.length);
       placements.push(
         buildPlacementForSlot(slot, placements.length, chosen, sourceStartSec, rate)
@@ -981,25 +1051,6 @@ export function generateAutoClipPlan(
     return strictVideoOnLongSlots ? [] : activeList;
   };
 
-  const isFreshRelativeToPriorTakes = (entry: PoolAsset, dur: number): boolean => {
-    if (entry.kind === 'image') return !softExcludedImgKeys.has(entry.contentKey);
-    const priorSoft = softExcludedRangesByKey.get(entry.contentKey);
-    if (!priorSoft || priorSoft.length === 0) return true;
-    const mediaNeed = Math.min(dur * entry.rate, Math.max(0.4, entry.initEnd - entry.initStart));
-    const unseen = subtractUsedIntervals(
-      [entry.initStart, entry.initEnd],
-      [
-        ...(usedSlicesByKey.get(entry.contentKey) ?? []).map(
-          ([us, ue]): [number, number] => [Math.max(entry.initStart, us - slicePad), ue + slicePad]
-        ),
-        ...(excludedRangesByKey.get(entry.contentKey) ?? []),
-        ...priorSoft,
-      ],
-      minSliceKeep
-    );
-    return unseen.some(([rs, re]) => re - rs >= mediaNeed - 0.01);
-  };
-
   // Strictly prioritize unused files first (minUsage exact equality, zero +1 shortcut),
   // prefer files/slices not already shown in recent takes, and maximize distance since nearest timeline placement.
   const pickShuffledAsset = (
@@ -1062,15 +1113,25 @@ export function generateAutoClipPlan(
         const va = e.binItem.visualAnalysis;
         if (va) {
           if (va.isFlatOrBlack) score -= 2.5;
+          if (va.isBlurry) score -= 0.85;
           if (e.kind === 'video') {
             score += (1 - Math.abs(va.motionEnergy - slot.energy)) * 1.1;
           } else {
-            // Subtle visual punch affinity for photos on energetic vs calm sections
+            // Subtle visual punch, color vibrancy & warmth harmony matching calm vs drop energy
             const targetPunch = slot.energy;
-            const photoPunch = va.brightness * 0.45 + va.contrast * 0.35 + va.saturation * 0.2;
-            score += (1 - Math.abs(photoPunch - targetPunch)) * 0.6;
+            const photoPunch =
+              va.brightness * 0.35 +
+              va.contrast * 0.30 +
+              va.saturation * 0.15 +
+              (va.colorfulness ?? va.saturation) * 0.20;
+            score += (1 - Math.abs(photoPunch - targetPunch)) * 0.65;
+            if (va.warmth !== undefined) {
+              const isCalm = slot.section === 'intro' || slot.section === 'beatless' || slot.section === 'outro';
+              score += isCalm ? va.warmth * 0.12 : -Math.abs(va.warmth) * 0.04;
+            }
           }
-          score += va.sharpness * 0.25;
+          score += (va.qualityScore ?? va.sharpness) * 0.38;
+          score += va.sharpness * 0.18;
         }
         return score;
       };

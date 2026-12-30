@@ -41,6 +41,10 @@ interface AutoClipGeneratorBoxProps {
   sectionColorClass: (secType: MusicalSectionType) => string;
   onUpdateConfig: (patch: Partial<StudioConfig>) => void;
   onSeekAbsolute?: (sec: number) => void;
+  freshImagesRemaining?: number;
+  freshImagesTotal?: number;
+  nearDuplicateCount?: number;
+  onResetAutoClipCycle?: () => void;
 }
 
 export function AutoClipGeneratorBox({
@@ -65,6 +69,10 @@ export function AutoClipGeneratorBox({
   sectionColorClass,
   onUpdateConfig,
   onSeekAbsolute,
+  freshImagesRemaining,
+  freshImagesTotal,
+  nearDuplicateCount = 0,
+  onResetAutoClipCycle,
 }: AutoClipGeneratorBoxProps) {
   const sourceOrder: AutoClipSourceOrder = autoClipCfg.sourceOrder ?? 'library';
   const isChronoOrder = sourceOrder === 'date_asc' || sourceOrder === 'date_desc';
@@ -74,10 +82,19 @@ export function AutoClipGeneratorBox({
   const activeVideosCount = activeItems.filter((b) => b.kind === 'video').length;
   const hasPhotos = activePhotosCount > 0;
   const hasMixedMedia = activePhotosCount > 0 && activeVideosCount > 0;
+  const analyzedCount = activeItems.filter((b) => Boolean(b.visualAnalysis)).length;
   const datedMediaCount = activeItems.filter(
     (b) => getMediaSortTimestamp(b) !== undefined
   ).length;
   const maxPhotoSecVal = Math.max(0.6, Math.min(6.0, autoClipCfg.maxPhotoSec ?? 2.4));
+  const hasFreshTracker =
+    typeof freshImagesTotal === 'number' &&
+    freshImagesTotal > 0 &&
+    typeof freshImagesRemaining === 'number';
+  const hasStartedCycle = hasFreshTracker && freshImagesRemaining < freshImagesTotal;
+  const isChronoPresetActive =
+    autoClipCfg.presetId === 'story_order' ||
+    (isChronoOrder && autoClipCfg.mode === 'auto_rhythm');
   return (
     <div className="rounded-lg border border-amber-500/35 bg-[#151A25] p-2.5 space-y-2 mt-2">
                     <div className="flex items-start justify-between gap-2">
@@ -178,8 +195,51 @@ export function AutoClipGeneratorBox({
                             )
                           )}
                         </div>
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pt-1 border-t border-[#262B38]/70 text-[9px] text-gray-400 font-mono">
+                          <span className="text-amber-300/90">
+                            {songStructure.dropImpactBeats.length} {t.songAnalysisDropsLabel}
+                          </span>
+                          {songStructure.dynamicContrast !== undefined && (
+                            <span className="text-cyan-300/90">
+                              {t.songAnalysisContrastLabel}: {Math.round(songStructure.dynamicContrast * 100)}%
+                            </span>
+                          )}
+                          {songStructure.tempoStability !== undefined && (
+                            <span className="text-emerald-300/90">
+                              {t.songAnalysisStabilityLabel}: {Math.round(songStructure.tempoStability * 100)}%
+                            </span>
+                          )}
+                        </div>
                       </div>
                     )}
+
+                    {/* Prominent Chronological Music Video Preset Card */}
+                    <button
+                      type="button"
+                      onClick={() => applyAutoClipPreset('story_order')}
+                      className={`w-full rounded-md border px-2.5 py-2 text-left transition-colors cursor-pointer flex items-start gap-2 ${
+                        isChronoPresetActive
+                          ? 'border-cyan-400/90 bg-cyan-500/18 text-cyan-100'
+                          : 'border-cyan-500/35 bg-[#0E1620] text-gray-200 hover:border-cyan-400/70 hover:bg-cyan-500/10'
+                      }`}
+                    >
+                      <Calendar className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" aria-hidden="true" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold truncate">
+                            {t.autoClipChronoFeaturedTitle}
+                          </span>
+                          {datedMediaCount > 0 && (
+                            <span className="font-mono text-[9px] px-1 rounded bg-[#0B0D11]/80 border border-cyan-500/35 text-cyan-300 shrink-0">
+                              {datedMediaCount}/{activeMediaCount}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[9.5px] text-cyan-200/75 leading-snug mt-0.5">
+                          {t.autoClipChronoFeaturedDesc}
+                        </p>
+                      </div>
+                    </button>
 
                     {/* Quick Auto-Clip Presets */}
                     <div className="space-y-1">
@@ -194,7 +254,9 @@ export function AutoClipGeneratorBox({
                             onClick={() => applyAutoClipPreset(preset.id)}
                             className={`py-1 px-1 rounded border text-[9.5px] font-medium cursor-pointer truncate transition-colors ${
                               autoClipCfg.presetId === preset.id
-                                ? 'border-amber-400/90 bg-amber-500/20 text-amber-200'
+                                ? preset.id === 'story_order'
+                                  ? 'border-cyan-400/90 bg-cyan-500/20 text-cyan-200'
+                                  : 'border-amber-400/90 bg-amber-500/20 text-amber-200'
                                 : 'border-[#262B38] bg-[#0E1016] text-gray-300 hover:border-gray-500'
                             }`}
                           >
@@ -851,6 +913,48 @@ export function AutoClipGeneratorBox({
                       </div>
                     )}
 
+                    {(activeMediaCount > 0 && (analyzedCount > 0 || hasFreshTracker)) && (
+                      <div className="rounded border border-[#262B38] bg-[#0B0D11]/80 px-2 py-1.5 space-y-1 text-[9.5px]">
+                        {analyzedCount > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-gray-400">
+                            <span>{t.mediaAnalysisSummaryLabel}</span>
+                            <span className="font-mono text-gray-300">
+                              {analyzedCount}/{activeMediaCount} {t.mediaAnalysisAnalyzedShortLabel}
+                              {nearDuplicateCount > 0 && (
+                                <span className="text-amber-300/90">
+                                  {' · '}
+                                  {nearDuplicateCount} {t.mediaAnalysisDupShortLabel}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        )}
+                        {hasFreshTracker && (
+                          <div className="flex items-center justify-between gap-2 text-gray-300">
+                            <span>{t.autoClipFreshRemainingLabel}</span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span
+                                className={`font-mono font-semibold ${
+                                  freshImagesRemaining > 0 ? 'text-emerald-300' : 'text-amber-300'
+                                }`}
+                              >
+                                {freshImagesRemaining}/{freshImagesTotal}
+                              </span>
+                              {hasStartedCycle && onResetAutoClipCycle && (
+                                <button
+                                  type="button"
+                                  onClick={onResetAutoClipCycle}
+                                  className="px-1.5 py-0.2 rounded border border-[#343B4D] bg-[#141821] hover:border-cyan-400/70 text-[9px] text-cyan-200 cursor-pointer"
+                                >
+                                  {t.autoClipResetCycleBtn}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       onClick={handleTriggerAutoClipGenerate}
@@ -860,11 +964,13 @@ export function AutoClipGeneratorBox({
                       <span>
                         {mediaItems.length > 0 && autoClipCfg.targetMode === 'append'
                           ? t.autoClipAppendBtn
-                          : isChronoOrder && variationTake <= 1
-                            ? t.autoClipCreateChronoBtn
-                            : variationTake > 1
-                              ? t.autoClipVariantBtn
-                              : t.binAutoClipBtn}
+                          : mediaItems.length > 0 && autoClipCfg.targetMode === 'replace' && hasStartedCycle && freshImagesRemaining! > 0
+                            ? t.autoClipRegenFreshBtn
+                            : isChronoOrder && variationTake <= 1
+                              ? t.autoClipCreateChronoBtn
+                              : variationTake > 1
+                                ? t.autoClipVariantBtn
+                                : t.binAutoClipBtn}
                       </span>
                       {variationTake > 1 && (
                         <span className="px-1.5 py-0.2 rounded bg-[#0B0D11]/80 border border-amber-400/45 text-[9.5px] font-mono text-amber-300">

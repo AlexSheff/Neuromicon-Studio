@@ -208,6 +208,7 @@ export default function App() {
   const audioBlobKeyRef = useRef<string | undefined>(undefined);
   const priorGenAvoidUrlsRef = useRef<Set<string>>(new Set());
   const priorGenAvoidRangesRef = useRef<Map<string, Array<[number, number]>>>(new Map());
+  const [priorAvoidVersion, setPriorAvoidVersion] = useState(0);
   const autoReplaceHistoryRef = useRef<Map<string, string[]>>(new Map());
   const autoReplaceSlicesRef = useRef<Map<string, Map<string, Array<[number, number]>>>>(new Map());
 
@@ -1005,7 +1006,30 @@ export default function App() {
     setConfig,
     setCurrentTime,
     setAutoTimelineZoomSignal,
+    onPriorAvoidUpdated: () => setPriorAvoidVersion((v) => v + 1),
   });
+
+  const handleResetAutoClipCycle = useCallback(() => {
+    priorGenAvoidUrlsRef.current.clear();
+    priorGenAvoidRangesRef.current.clear();
+    setPriorAvoidVersion((v) => v + 1);
+    showUndoToast(tFor(langRef.current).autoClipCycleResetToast);
+  }, [showUndoToast]);
+
+  const { freshImagesTotal, freshImagesRemaining } = useMemo(() => {
+    const activeImgUrls = new Set(
+      mediaBin.filter((b) => b.roleTag !== 'hide' && b.kind === 'image' && b.url).map((b) => b.url)
+    );
+    let avoided = 0;
+    for (const u of priorGenAvoidUrlsRef.current) {
+      if (activeImgUrls.has(u)) avoided++;
+    }
+    return {
+      freshImagesTotal: activeImgUrls.size,
+      freshImagesRemaining: Math.max(0, activeImgUrls.size - avoided),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaBin, priorAvoidVersion]);
 
   const {
     handleAddFxOverlay,
@@ -1661,6 +1685,9 @@ export default function App() {
               onAnalyzeVideos={handleAnalyzeBinVideos}
               onStopVideoAnalysis={stopVideoAnalysis}
               videoAnalysisProgress={videoAnalysisProgress}
+              freshImagesRemaining={freshImagesRemaining}
+              freshImagesTotal={freshImagesTotal}
+              onResetAutoClipCycle={handleResetAutoClipCycle}
               onRemoveBinItem={handleRemoveBinItem}
               onClearBin={handleClearBin}
               onAddGeneratorScene={handleAddGeneratorScene}

@@ -81,6 +81,9 @@ export interface TrackStructureAnalysis {
   eventDensity?: number[];
   densitySlope?: number[];
   intensityCurve?: number[];
+  harmonicTension?: number[];
+  dynamicContrast?: number;
+  tempoStability?: number;
 }
 
 export interface AudioAnalysisMap extends TrackStructureAnalysis {

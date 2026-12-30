@@ -208,7 +208,9 @@ export interface VideoMotionSegment {
   endSec: number;
   motionEnergy: number; // 0..1
   brightness: number; // 0..1
+  sharpness?: number; // 0..1
   isFlatOrBlack: boolean;
+  isSceneCut?: boolean;
 }
 
 export interface MediaVisualAnalysis {
@@ -220,6 +222,10 @@ export interface MediaVisualAnalysis {
   sharpness: number; // 0..1 normalized edge energy
   motionEnergy: number; // 0..1 (0 for images, inter-frame delta for videos)
   isFlatOrBlack: boolean;
+  isBlurry?: boolean;
+  warmth?: number; // -1 (cool) .. +1 (warm)
+  colorfulness?: number; // 0..1 Hasler-Susstrunk style colorfulness
+  qualityScore?: number; // 0..1 composite exposure/sharpness/contrast score
   aHash64: string; // 16-char lowercase hex 8x8 perceptual hash
   segments?: VideoMotionSegment[];
 }

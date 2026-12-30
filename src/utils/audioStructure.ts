@@ -1128,6 +1128,39 @@ export function analyzeMusicalStructure(
     }
   }
 
+  // Per-beat harmonic tension (melodic leap + spectral shift + pitch lift), track dynamic contrast & tempo stability
+  const harmonicTension = new Array<number>(count).fill(0.5);
+  for (let i = 0; i < count; i++) {
+    const rawT =
+      (melodicNovelty[i] ?? 0) * 0.34 +
+      (structuralNovelty[i] ?? 0) * 0.24 +
+      (pitchHeight[i] ?? 0.5) * 0.22 +
+      Math.max(0, pitchSlope[i] ?? 0) * 0.45 +
+      (vocalMelodyFlux[i] ?? 0) * 0.20;
+    harmonicTension[i] = Number(Math.max(0, Math.min(1, rawT)).toFixed(3));
+  }
+  const sortedE = [...phraseEnergy].sort((a, b) => a - b);
+  const p10E = sortedE[Math.floor(sortedE.length * 0.1)] ?? 0;
+  const p90E = sortedE[Math.floor(sortedE.length * 0.9)] ?? p10E;
+  const dynamicContrast = Number(Math.max(0, Math.min(1, (p90E - p10E) * 1.15)).toFixed(3));
+
+  let tempoStability = 1.0;
+  if (count >= 4) {
+    const ibis: number[] = [];
+    for (let i = 1; i < count; i++) {
+      const dt = beatTimes[i] - beatTimes[i - 1];
+      if (dt > 0.15 && dt < 2.0) ibis.push(dt);
+    }
+    if (ibis.length >= 3) {
+      const sortedIbi = [...ibis].sort((a, b) => a - b);
+      const med = sortedIbi[Math.floor(sortedIbi.length / 2)] || 0.5;
+      let absDev = 0;
+      for (const dt of ibis) absDev += Math.abs(dt - med);
+      const relMad = absDev / (ibis.length * Math.max(0.1, med));
+      tempoStability = Number(Math.max(0, Math.min(1, 1 - relMad * 3.2)).toFixed(3));
+    }
+  }
+
   return {
     beatSections,
     segments,
@@ -1154,6 +1187,9 @@ export function analyzeMusicalStructure(
     eventDensity,
     densitySlope,
     intensityCurve,
+    harmonicTension,
+    dynamicContrast,
+    tempoStability,
   };
 }
 

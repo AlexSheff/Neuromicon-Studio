@@ -88,6 +88,7 @@ export interface UseAutoEditingParams {
   setConfig: React.Dispatch<React.SetStateAction<StudioConfig>>;
   setCurrentTime: React.Dispatch<React.SetStateAction<number>>;
   setAutoTimelineZoomSignal: React.Dispatch<React.SetStateAction<TimelineZoomSignal | null>>;
+  onPriorAvoidUpdated?: () => void;
 }
 
 /**
@@ -125,6 +126,7 @@ export function useAutoEditing({
   setConfig,
   setCurrentTime,
   setAutoTimelineZoomSignal,
+  onPriorAvoidUpdated,
 }: UseAutoEditingParams) {
   const handleCreateRandomBeatAutoClip = useCallback(
     (autoCfg: AutoClipGenerateConfig) => {
@@ -390,12 +392,18 @@ export function useAutoEditing({
         const currentAvoidImgCount = Array.from(priorGenAvoidUrlsRef.current).filter((u) =>
           uniqueBinImgUrls.has(u)
         ).length;
-        const freshImgsLeft = uniqueBinImgUrls.size - currentAvoidImgCount;
-        const imgResetThreshold = Math.max(2, Math.ceil(uniqueBinImgUrls.size * 0.25));
+        const hadFreshImgs = Math.max(0, uniqueBinImgUrls.size - currentAvoidImgCount);
+        const reusedPriorImg = Array.from(newlyPlacedImgUrls).some((u) =>
+          priorGenAvoidUrlsRef.current.has(u)
+        );
+        const unionImgCount = new Set([
+          ...Array.from(priorGenAvoidUrlsRef.current).filter((u) => uniqueBinImgUrls.has(u)),
+          ...newlyPlacedImgUrls,
+        ]).size;
+        const remainingFreshAfter = Math.max(0, uniqueBinImgUrls.size - unionImgCount);
         if (
           uniqueBinImgUrls.size > 0 &&
-          (currentAvoidImgCount >= Math.ceil(uniqueBinImgUrls.size * 0.65) ||
-            freshImgsLeft < imgResetThreshold)
+          (remainingFreshAfter === 0 || (reusedPriorImg && hadFreshImgs < newlyPlacedImgUrls.size))
         ) {
           priorGenAvoidUrlsRef.current.clear();
           for (const u of newlyPlacedImgUrls) priorGenAvoidUrlsRef.current.add(u);
@@ -426,7 +434,7 @@ export function useAutoEditing({
           const prevList = priorGenAvoidRangesRef.current.get(u) || [];
           priorGenAvoidRangesRef.current.set(u, mergeRangeIntervals([...prevList, ...newList]));
         }
-        const minHealthyRemain = Math.max(2.0, effectiveSyncCfg.minClipSec * 1.4);
+        const minHealthyRemain = Math.max(1.5, effectiveSyncCfg.minClipSec * 1.15);
         for (const [u, ranges] of Array.from(priorGenAvoidRangesRef.current.entries())) {
           if (!validBinUrls.has(u)) {
             priorGenAvoidRangesRef.current.delete(u);
@@ -437,7 +445,7 @@ export function useAutoEditing({
             const merged = mergeRangeIntervals(ranges);
             const covered = merged.reduce((s, [a, b]) => s + Math.max(0, b - a), 0);
             const remainingUsable = Math.max(0, usableSpan - covered);
-            if (covered >= usableSpan * 0.65 || remainingUsable < minHealthyRemain) {
+            if (remainingUsable < minHealthyRemain) {
               const latest = newlyPlacedVideoRanges.get(u);
               if (latest && latest.length > 0) {
                 priorGenAvoidRangesRef.current.set(u, mergeRangeIntervals(latest));
@@ -449,6 +457,7 @@ export function useAutoEditing({
             }
           }
         }
+        onPriorAvoidUpdated?.();
       }
 
       const nextItems = isAppend
@@ -524,6 +533,7 @@ export function useAutoEditing({
       mediaBinRef,
       mediaItemsRef,
       monoDataRef,
+      onPriorAvoidUpdated,
       priorGenAvoidRangesRef,
       priorGenAvoidUrlsRef,
       pushImmediateHistory,

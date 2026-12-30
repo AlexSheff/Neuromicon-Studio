@@ -93,6 +93,9 @@ interface MediaInputPanelProps {
   onAnalyzeVideos?: () => void;
   onStopVideoAnalysis?: () => void;
   videoAnalysisProgress?: { running: boolean; done: number; total: number };
+  freshImagesRemaining?: number;
+  freshImagesTotal?: number;
+  onResetAutoClipCycle?: () => void;
   onRemoveBinItem: (binItemId: string) => void;
   onClearBin: () => void;
   onAddGeneratorScene: (
@@ -174,6 +177,9 @@ export function MediaInputPanel({
   onAnalyzeVideos,
   onStopVideoAnalysis,
   videoAnalysisProgress,
+  freshImagesRemaining,
+  freshImagesTotal,
+  onResetAutoClipCycle,
   onSortClipsByDate,
   onRemoveVisual,
   onClearVisuals,
@@ -294,7 +300,10 @@ export function MediaInputPanel({
       ...prev,
       ...found.config,
       sourceOrder: found.config.sourceOrder ?? prev.sourceOrder ?? 'library',
-      targetMode: isTimelineFullMusic && prev.targetMode === 'append' ? 'replace' : prev.targetMode,
+      targetMode:
+        presetId === 'story_order' || (isTimelineFullMusic && prev.targetMode === 'append')
+          ? 'replace'
+          : prev.targetMode,
       presetId,
     }));
   };
@@ -1407,6 +1416,17 @@ export function MediaInputPanel({
                     sectionColorClass={sectionColorClass}
                     onUpdateConfig={onUpdateConfig}
                     onSeekAbsolute={onSeekAbsolute}
+                    freshImagesRemaining={freshImagesRemaining}
+                    freshImagesTotal={freshImagesTotal}
+                    nearDuplicateCount={nearDuplicateMap.size}
+                    onResetAutoClipCycle={
+                      onResetAutoClipCycle
+                        ? () => {
+                            setVariationTake(1);
+                            onResetAutoClipCycle();
+                          }
+                        : undefined
+                    }
                   />
                 </div>
               )}

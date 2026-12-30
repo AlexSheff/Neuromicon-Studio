@@ -364,29 +364,38 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     // so holds land cleanly onto musical transitions instead of overshooting across them.
     let nextDropDelta = -1;
     let nextBoundaryDelta = -1;
+    let nextNoveltyDelta = -1;
     let nextMelodyDelta = -1;
     for (let d = 1; d <= 20 && bIdx + d < beatTimes.length; d++) {
-      if (nextDropDelta < 0 && dropImpactSet.has(bIdx + d)) {
+      const idxD = bIdx + d;
+      if (nextDropDelta < 0 && dropImpactSet.has(idxD)) {
         nextDropDelta = d;
+      }
+      if (!isGridOnlySync && nextBoundaryDelta < 0 && isSectionBoundaryIdx(idxD)) {
+        nextBoundaryDelta = d;
       }
       if (
         !isGridOnlySync &&
-        nextBoundaryDelta < 0 &&
-        (isSectionBoundaryIdx(bIdx + d) || (structuralNovelty[bIdx + d] ?? 0) >= 0.72)
+        nextNoveltyDelta < 0 &&
+        (structuralNovelty[idxD] ?? 0) >= 0.78 &&
+        isDownbeatIndex(idxD)
       ) {
-        nextBoundaryDelta = d;
+        nextNoveltyDelta = d;
       }
       if (
         hasRealAudioSignals &&
         !isGridOnlySync &&
         nextMelodyDelta < 0 &&
         d >= 2 &&
-        melodicCueSet.has(bIdx + d) &&
-        melodyScoreAt(bIdx + d) >= (isMelodicContext ? 0.64 : 0.78)
+        melodicCueSet.has(idxD) &&
+        melodyScoreAt(idxD) >= (isMelodicContext ? 0.64 : 0.78)
       ) {
         nextMelodyDelta = d;
       }
       if (nextDropDelta > 0 && (nextBoundaryDelta > 0 || isGridOnlySync) && (nextMelodyDelta > 0 || isGridOnlySync)) break;
+    }
+    if (nextBoundaryDelta < 0 && nextNoveltyDelta > 0) {
+      nextBoundaryDelta = nextNoveltyDelta;
     }
     const curPitch = pitchHeight[bIdx] ?? 0.5;
     const curPitchSlope = pitchSlope[bIdx] ?? 0;

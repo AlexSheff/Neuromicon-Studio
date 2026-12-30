@@ -29,7 +29,7 @@ export function useMediaVisualAnalysis(
   const onSaveRef = useRef(onSaveAnalysis);
   onSaveRef.current = onSaveAnalysis;
 
-  // Automatically compute ultra-cheap 32x32 image metrics & perceptual hashes once per image
+  // Automatically compute lightweight 64x64 image metrics, quality score & perceptual hashes
   useEffect(() => {
     const ids = new Set(mediaBin.map((b) => b.id));
     for (const oldId of attemptedImgIdsRef.current) {
@@ -46,16 +46,29 @@ export function useMediaVisualAnalysis(
     );
     if (pending.length === 0) return;
 
-    const timer = window.setTimeout(() => {
-      for (const item of pending.slice(0, 12)) {
+    let cancelled = false;
+    let timer = 0;
+    const processNextBatch = (offset: number) => {
+      if (cancelled) return;
+      const batch = pending.slice(offset, offset + 24);
+      if (batch.length === 0) return;
+      for (const item of batch) {
         attemptedImgIdsRef.current.add(item.id);
         const analysis = item.imageElement ? analyzeImageElement(item.imageElement) : undefined;
         if (analysis) {
           onSaveRef.current(item.id, analysis);
         }
       }
-    }, 60);
-    return () => window.clearTimeout(timer);
+      if (offset + 24 < pending.length) {
+        timer = window.setTimeout(() => processNextBatch(offset + 24), 24);
+      }
+    };
+
+    timer = window.setTimeout(() => processNextBatch(0), 40);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [mediaBin]);
 
   const stopAnalysis = useCallback(() => {
