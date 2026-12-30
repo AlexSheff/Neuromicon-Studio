@@ -213,6 +213,7 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     beatSections,
     dropImpactBeats,
     beatlessMelodicCues,
+    melodicPhraseBeats = [],
     beatStrength = onsetAccent,
     vocalMelodyFlux = melodicNovelty,
     vocalPresence = new Array(beatTimes.length).fill(0.35),
@@ -220,6 +221,9 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
   } = structure;
   const dropImpactSet = new Set(dropImpactBeats);
   const beatlessCueSet = new Set(beatlessMelodicCues);
+  const melodicCueSet = new Set([...beatlessMelodicCues, ...melodicPhraseBeats]);
+  const melodyScoreAt = (idx: number, fallback = 0.35): number =>
+    (melodicNovelty[idx] ?? fallback) * 0.68 + (vocalMelodyFlux[idx] ?? fallback) * 0.32;
 
   const isDownbeatIndex = (idx: number): boolean =>
     ((idx - barAnchorIdx) % barBeats + barBeats) % barBeats === 0;
@@ -230,10 +234,18 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       return isDownbeatIndex(idx) ? 0.56 : 0.42;
     }
     const bs = beatStrength[idx] ?? onsetAccent[idx] ?? fallback;
-    const vm = Math.max(vocalMelodyFlux[idx] ?? fallback * 0.8, melodicNovelty[idx] ?? fallback * 0.8);
+    const vm = melodyScoreAt(idx, fallback * 0.8);
     const sn = structuralNovelty[idx] ?? 0;
-    const boundaryBoost = isSectionBoundaryIdx(idx) ? 0.16 : 0;
-    return Math.max(0.15, Math.min(1, bs * 0.52 + vm * 0.28 + sn * 0.20 + boundaryBoost));
+    const voc = vocalPresence[idx] ?? 0.35;
+    const sec = beatSections[idx] ?? 'verse';
+    const isMelodicFocus = sec === 'beatless' || sec === 'intro' || sec === 'outro' || voc >= 0.62;
+    const boundaryBoost = isSectionBoundaryIdx(idx) ? 0.16 : melodicCueSet.has(idx) && isMelodicFocus ? 0.1 : 0;
+    const weighted = isMelodicFocus
+      ? vm * 0.56 + bs * 0.24 + sn * 0.20
+      : sec === 'drop'
+        ? bs * 0.50 + vm * 0.30 + sn * 0.20
+        : bs * 0.40 + vm * 0.40 + sn * 0.20;
+    return Math.max(0.15, Math.min(1, weighted + boundaryBoost));
   };
 
   // Compute run-level personality dials once via RNG when shouldShuffle=true so every
@@ -265,17 +277,30 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       : Math.max(0, Math.min(1, rawEnergy + takeEnergyBias * 0.5));
     const section: MusicalSectionType = isGridOnlySync ? 'verse' : beatSections[bIdx] ?? 'verse';
     const curOnset = beatStrength[bIdx] ?? onsetAccent[bIdx] ?? 0.5;
-    const curMelody = Math.max(vocalMelodyFlux[bIdx] ?? 0.4, melodicNovelty[bIdx] ?? 0.4);
-    const hitStrength = isGridOnlySync ? 0.5 : curOnset * 0.58 + curMelody * 0.42;
+    const curMelody = melodyScoreAt(bIdx, 0.4);
+    const curVocal = vocalPresence[bIdx] ?? 0.35;
+    const isMelodicContext =
+      !isGridOnlySync &&
+      (section === 'beatless' ||
+        section === 'intro' ||
+        section === 'outro' ||
+        curVocal >= 0.55 ||
+        rawEnergy < 0.56);
+    const hitStrength = isGridOnlySync
+      ? 0.5
+      : isMelodicContext
+        ? curMelody * 0.62 + curOnset * 0.38
+        : curOnset * 0.54 + curMelody * 0.46;
     const isShortSpan = totalSpanSec < 26;
     const prevStep1 = recentSteps.length > 0 ? recentSteps[recentSteps.length - 1] : 0;
     const prevStep2 = recentSteps.length > 1 ? recentSteps[recentSteps.length - 2] : 0;
     const prevStep3 = recentSteps.length > 2 ? recentSteps[recentSteps.length - 3] : 0;
 
-    // Locate next upcoming drop impact beat & major section boundary within the next maxClipBound window
-    // so long holds land cleanly onto structural transitions instead of overshooting across them.
+    // Locate next upcoming drop impact beat, major section boundary & melodic phrase turn
+    // so holds land cleanly onto musical transitions instead of overshooting across them.
     let nextDropDelta = -1;
     let nextBoundaryDelta = -1;
+    let nextMelodyDelta = -1;
     for (let d = 1; d <= 20 && bIdx + d < beatTimes.length; d++) {
       if (nextDropDelta < 0 && dropImpactSet.has(bIdx + d)) {
         nextDropDelta = d;
@@ -287,7 +312,17 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       ) {
         nextBoundaryDelta = d;
       }
-      if (nextDropDelta > 0 && (nextBoundaryDelta > 0 || isGridOnlySync)) break;
+      if (
+        hasRealAudioSignals &&
+        !isGridOnlySync &&
+        nextMelodyDelta < 0 &&
+        d >= 2 &&
+        melodicCueSet.has(bIdx + d) &&
+        melodyScoreAt(bIdx + d) >= (isMelodicContext ? 0.64 : 0.78)
+      ) {
+        nextMelodyDelta = d;
+      }
+      if (nextDropDelta > 0 && (nextBoundaryDelta > 0 || isGridOnlySync) && (nextMelodyDelta > 0 || isGridOnlySync)) break;
     }
     const isBuildupBeforeDrop =
       section === 'buildup' || (nextDropDelta > 0 && nextDropDelta <= 8 && section !== 'drop');
@@ -540,11 +575,19 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
           isSlowEditorial
             ? [12, 16, 8, 20]
             : hasRealAudioSignals
-              ? [12, 8, 6, 16]
+              ? curMelody >= 0.58
+                ? [8, 6, 12, 4]
+                : [12, 8, 6, 16]
               : [8, 6, 12, 4]
         );
       } else if (rawEnergy < 0.64) {
-        preferredOrder = scaleSteps(avgTargetPerFile >= 9 ? [8, 6, 12, 4] : [6, 8, 4, 12]);
+        preferredOrder = scaleSteps(
+          hasRealAudioSignals && curMelody >= 0.62 && curVocal >= 0.52
+            ? [4, 6, 8, 12]
+            : avgTargetPerFile >= 9
+              ? [8, 6, 12, 4]
+              : [6, 8, 4, 12]
+        );
       } else {
         preferredOrder = scaleSteps([4, 8, 6, 12]);
       }
@@ -591,6 +634,15 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     ) {
       candSet.add(nextBoundaryDelta);
     }
+    if (
+      !isGridOnlySync &&
+      arrangementDynamics >= 0.3 &&
+      nextMelodyDelta >= minSteps &&
+      nextMelodyDelta <= maxDirectDropStep &&
+      rhythm !== 'beats_1'
+    ) {
+      candSet.add(nextMelodyDelta);
+    }
 
     if (enforceBarGrid) {
       const phaseRem = ((bIdx - barAnchorIdx) % barBeats + barBeats) % barBeats;
@@ -619,7 +671,13 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       !(isShortSpan && rawEnergy >= 0.66 && rhythm === 'auto')
     ) {
       const barOrHalfBar = candidates.filter((s) => {
-        if (s === nextDropDelta || s === nextBoundaryDelta) return true;
+        if (
+          s === nextDropDelta ||
+          s === nextBoundaryDelta ||
+          (s === nextMelodyDelta && (isMelodicContext || melodyScoreAt(bIdx + s) >= 0.68))
+        ) {
+          return true;
+        }
         const nextIdx = Math.min(beatTimes.length - 1, bIdx + s);
         const halfBar = ((nextIdx - barAnchorIdx) % halfBarBeats + halfBarBeats) % halfBarBeats === 0;
         return isDownbeatIndex(nextIdx) || (s === 6 * beatSubdiv && halfBar);
@@ -655,11 +713,23 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
           return isDownbeatIndex(idx) ? 0.45 : 0.15;
         }
         const bs = beatStrength[idx] ?? onsetAccent[idx] ?? 0.4;
-        const vm = Math.max(vocalMelodyFlux[idx] ?? 0.35, melodicNovelty[idx] ?? 0.35);
+        const vm = melodyScoreAt(idx, 0.35);
+        const voc = vocalPresence[idx] ?? 0.35;
         const sn = structuralNovelty[idx] ?? 0;
+        const sec = beatSections[idx] ?? 'verse';
+        const melodicLead = sec === 'beatless' || sec === 'intro' || sec === 'outro' || voc >= 0.55;
         const boundaryTerm = isSectionBoundaryIdx(idx) ? 0.58 : sn >= 0.7 ? 0.38 : 0;
-        const impactTerm = dropImpactSet.has(idx) ? 0.58 : beatlessCueSet.has(idx) ? 0.28 : 0;
-        return (bs * 0.5 + vm * 0.5) * dynWeight + (boundaryTerm + impactTerm) * (0.65 + arrangementDynamics * 0.5);
+        const impactTerm = dropImpactSet.has(idx)
+          ? 0.58
+          : beatlessCueSet.has(idx)
+            ? 0.34
+            : melodicCueSet.has(idx)
+              ? melodicLead
+                ? 0.16
+                : 0.08
+              : 0;
+        const coreMix = melodicLead ? bs * 0.34 + vm * 0.66 : bs * 0.50 + vm * 0.50;
+        return coreMix * dynWeight + (boundaryTerm + impactTerm) * (0.65 + arrangementDynamics * 0.5);
       };
       const musicalA = musicalScoreAt(idxA);
       const musicalB = musicalScoreAt(idxB);
@@ -675,15 +745,24 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
         if (nextBoundaryDelta > 0 && arrangementDynamics >= 0.45 && stepLen > nextBoundaryDelta) {
           return 0.48 * dynWeight + overLen;
         }
+        if (
+          hasRealAudioSignals &&
+          nextMelodyDelta > 0 &&
+          arrangementDynamics >= 0.35 &&
+          stepLen > nextMelodyDelta &&
+          (section === 'beatless' || melodyScoreAt(bIdx + nextMelodyDelta) >= 0.84)
+        ) {
+          return (section === 'beatless' ? 0.28 : 0.14) * dynWeight + overLen;
+        }
         let maxDropJump = 0;
         for (let m = bIdx + Math.max(barBeats, minSteps); m < Math.min(beatTimes.length - 1, bIdx + stepLen); m++) {
           const dE = (phraseEnergy[m] ?? rawEnergy) - rawEnergy;
-          const mPeak = (beatStrength[m] ?? onsetAccent[m] ?? 0) * 0.5 + (vocalMelodyFlux[m] ?? melodicNovelty[m] ?? 0) * 0.5;
+          const mPeak = (beatStrength[m] ?? onsetAccent[m] ?? 0) * 0.45 + melodyScoreAt(m, 0) * 0.55;
           if (
             dropImpactSet.has(m) ||
             isSectionBoundaryIdx(m) ||
             dE >= 0.24 ||
-            (isDownbeatIndex(m) && (dE >= 0.16 || (mPeak >= 0.9 && Math.abs(dE) >= 0.08)))
+            (isDownbeatIndex(m) && (dE >= 0.16 || (mPeak >= 0.88 && Math.abs(dE) >= 0.08)))
           ) {
             maxDropJump = Math.max(maxDropJump, 0.36 * Math.max(0.5, arrangementDynamics));
           }

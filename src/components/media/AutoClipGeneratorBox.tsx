@@ -1,7 +1,7 @@
-import { Shuffle, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { Calendar, Shuffle, SlidersHorizontal, Sparkles } from 'lucide-react';
 import React from 'react';
 import { tFor } from '../../i18n';
-import { AudioTrackState, StudioConfig, SyncAnalysisMode, VisualMediaState } from '../../types/studio';
+import { AudioTrackState, MediaBinItem, StudioConfig, SyncAnalysisMode, VisualMediaState } from '../../types/studio';
 import {
   AUTO_CLIP_PRESETS,
   AutoClipGenerateConfig,
@@ -16,10 +16,13 @@ import {
   MusicalSectionType,
   TrackStructureAnalysis,
 } from '../../utils/audioAnalyzer';
+import { AutoClipSourceOrder } from '../../utils/autoClipPresets';
+import { getMediaSortTimestamp } from '../../utils/mediaDate';
 
 interface AutoClipGeneratorBoxProps {
   t: ReturnType<typeof tFor>;
   audio: AudioTrackState | null;
+  mediaBin: MediaBinItem[];
   mediaItems: VisualMediaState[];
   config: StudioConfig;
   songStructure: TrackStructureAnalysis | null;
@@ -43,6 +46,7 @@ interface AutoClipGeneratorBoxProps {
 export function AutoClipGeneratorBox({
   t,
   audio,
+  mediaBin,
   mediaItems,
   config,
   songStructure,
@@ -62,6 +66,12 @@ export function AutoClipGeneratorBox({
   onUpdateConfig,
   onSeekAbsolute,
 }: AutoClipGeneratorBoxProps) {
+  const sourceOrder: AutoClipSourceOrder = autoClipCfg.sourceOrder ?? 'library';
+  const isChronoOrder = sourceOrder === 'date_asc' || sourceOrder === 'date_desc';
+  const activeMediaCount = mediaBin.filter((b) => b.roleTag !== 'hide').length;
+  const datedMediaCount = mediaBin.filter(
+    (b) => b.roleTag !== 'hide' && getMediaSortTimestamp(b) !== undefined
+  ).length;
   return (
     <div className="rounded-lg border border-amber-500/35 bg-[#151A25] p-2.5 space-y-2 mt-2">
                     <div className="flex items-start justify-between gap-2">
@@ -76,11 +86,15 @@ export function AutoClipGeneratorBox({
                           )}
                         </h3>
                         <p className="text-[10px] text-gray-400 leading-snug mt-0.5">
-                          {autoClipCfg.mode === 'auto_rhythm'
-                            ? t.autoClipModeHintAuto
-                            : autoClipCfg.mode === 'sequential'
-                              ? t.autoClipModeHintSeq
-                              : t.autoClipModeHintRandom}
+                          {sourceOrder === 'date_asc'
+                            ? t.autoClipModeHintDateAsc
+                            : sourceOrder === 'date_desc'
+                              ? t.autoClipModeHintDateDesc
+                              : autoClipCfg.mode === 'auto_rhythm'
+                                ? t.autoClipModeHintAuto
+                                : autoClipCfg.mode === 'sequential'
+                                  ? t.autoClipModeHintSeq
+                                  : t.autoClipModeHintRandom}
                         </p>
                       </div>
                       <button
@@ -198,6 +212,7 @@ export function AutoClipGeneratorBox({
                               mode: m.id,
                               editorialProfile: undefined,
                               shuffleOrder: m.id !== 'sequential',
+                              sourceOrder: m.id === 'sequential' ? prev.sourceOrder ?? 'library' : 'library',
                               presetId: undefined,
                             }))
                           }
@@ -212,16 +227,73 @@ export function AutoClipGeneratorBox({
                       ))}
                     </div>
 
+                    {/* Explicit Clip Order: Library vs Creation Time (chronological) */}
+                    <div className="space-y-1 rounded border border-[#262B38] bg-[#0E1016]/80 px-2 py-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[9.5px]">
+                        <span className="text-gray-400 inline-flex items-center gap-1 font-medium">
+                          <Calendar className="w-3 h-3 text-cyan-400 shrink-0" aria-hidden="true" />
+                          {t.autoClipOrderLabel}
+                        </span>
+                        {activeMediaCount > 0 && (
+                          <span className="font-mono text-[9px] text-gray-400">
+                            {datedMediaCount}/{activeMediaCount} {t.autoClipOrderDatedCount}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {(
+                          [
+                            { id: 'library', label: t.autoClipOrderLibrary },
+                            { id: 'date_asc', label: t.autoClipOrderDateAsc },
+                            { id: 'date_desc', label: t.autoClipOrderDateDesc },
+                          ] as { id: AutoClipSourceOrder; label: string }[]
+                        ).map((ord) => (
+                          <button
+                            key={ord.id}
+                            type="button"
+                            onClick={() =>
+                              setAutoClipCfg((prev) => ({
+                                ...prev,
+                                sourceOrder: ord.id,
+                                mode: ord.id === 'library' ? prev.mode : 'sequential',
+                                shuffleOrder: ord.id === 'library' ? prev.shuffleOrder : false,
+                                presetId: undefined,
+                              }))
+                            }
+                            className={`py-1 px-1 rounded border text-[9.5px] font-medium cursor-pointer truncate transition-colors ${
+                              sourceOrder === ord.id
+                                ? ord.id === 'library'
+                                  ? 'border-gray-500 bg-[#1A202D] text-gray-100'
+                                  : 'border-cyan-400/90 bg-cyan-500/20 text-cyan-200'
+                                : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
+                            }`}
+                          >
+                            {ord.label}
+                          </button>
+                        ))}
+                      </div>
+                      {isChronoOrder && activeMediaCount > 0 && datedMediaCount === 0 && (
+                        <p className="text-[9.5px] text-amber-300/85 leading-snug">
+                          {t.autoClipOrderNoDatesHint}
+                        </p>
+                      )}
+                    </div>
+
                     {/* Optional Timeline Slice Shuffle Toggle (Sequential vs Shuffled on Timeline) */}
-                    <label className="flex items-center justify-between text-[10px] text-gray-300 cursor-pointer px-0.5 pt-0.5">
+                    <label
+                      className={`flex items-center justify-between text-[10px] cursor-pointer px-0.5 pt-0.5 ${
+                        isChronoOrder ? 'text-gray-500' : 'text-gray-300'
+                      }`}
+                    >
                       <span>{t.autoClipShuffleOrderLabel}</span>
                       <input
                         type="checkbox"
-                        checked={autoClipCfg.shuffleOrder}
+                        checked={isChronoOrder ? false : autoClipCfg.shuffleOrder}
                         onChange={(e) =>
                           setAutoClipCfg((prev) => ({
                             ...prev,
                             shuffleOrder: e.target.checked,
+                            sourceOrder: e.target.checked ? 'library' : prev.sourceOrder ?? 'library',
                             presetId: undefined,
                           }))
                         }
@@ -689,9 +761,11 @@ export function AutoClipGeneratorBox({
                       <span>
                         {mediaItems.length > 0 && autoClipCfg.targetMode === 'append'
                           ? t.autoClipAppendBtn
-                          : variationTake > 1
-                            ? t.autoClipVariantBtn
-                            : t.binAutoClipBtn}
+                          : isChronoOrder && variationTake <= 1
+                            ? t.autoClipCreateChronoBtn
+                            : variationTake > 1
+                              ? t.autoClipVariantBtn
+                              : t.binAutoClipBtn}
                       </span>
                       {variationTake > 1 && (
                         <span className="px-1.5 py-0.2 rounded bg-[#0B0D11]/80 border border-amber-400/45 text-[9.5px] font-mono text-amber-300">

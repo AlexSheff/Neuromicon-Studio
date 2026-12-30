@@ -6,9 +6,11 @@ import {
   AutoClipMode,
   AutoClipMotionLevel,
   AutoClipRhythm,
+  AutoClipSourceOrder,
   AutoClipTransitionStyle,
   createSeededRng,
 } from './autoClipPresets';
+import { compareMediaByCreatedDate } from './mediaDate';
 import { resolveSafeVideoSourceRange } from './timelineGeometry';
 import { subtractUsedIntervals, TrackBeatGrid } from './audioStructure';
 import {
@@ -47,6 +49,7 @@ export function generateAutoClipPlan(
     startOffsetSec?: number;
     avoidAdjacentRepeat?: boolean;
     shuffleOrder?: boolean;
+    sourceOrder?: AutoClipSourceOrder;
     excludeEdgeSec?: number;
     excludeUsedUrls?: Set<string>;
     excludeVideoRangesByUrl?: Map<string, Array<[number, number]>>;
@@ -67,6 +70,11 @@ export function generateAutoClipPlan(
 ): AutoBeatSlicePlacement[] {
   binItems = binItems.filter((b) => b.roleTag !== 'hide');
   if (binItems.length === 0) return [];
+  const sourceOrder: AutoClipSourceOrder = options.sourceOrder ?? 'library';
+  if (sourceOrder === 'date_asc' || sourceOrder === 'date_desc') {
+    const dir = sourceOrder === 'date_asc' ? 'asc' : 'desc';
+    binItems = [...binItems].sort((a, b) => compareMediaByCreatedDate(a, b, dir));
+  }
   const mode: AutoClipMode = options.mode ?? 'auto_rhythm';
   const rawRhythm = options.rhythm ?? 'auto';
   const rhythm: Exclude<AutoClipRhythm, 'mixed'> = rawRhythm === 'mixed' ? 'auto' : rawRhythm;
@@ -329,7 +337,7 @@ export function generateAutoClipPlan(
         const barBonus = enforceBarGrid && isDownbeatIndex(b) ? 0.5 : 0;
         const accentBonus =
           (beatStrength[b] ?? onsetAccent[b] ?? 0.4) * 0.35 +
-          Math.max(vocalMelodyFlux[b] ?? 0.35, melodicNovelty[b] ?? 0.35) * 0.3 +
+          ((melodicNovelty[b] ?? 0.35) * 0.68 + (vocalMelodyFlux[b] ?? 0.35) * 0.32) * 0.34 +
           (isSectionBoundaryIdx(b) ? 0.35 : 0);
         const asymBonus =
           preferAsymmetric && Math.abs(d1 - d2) >= beatSec * 1.4

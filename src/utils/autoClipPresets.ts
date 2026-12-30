@@ -9,6 +9,7 @@ export type AutoClipTransitionStyle = 'musical' | 'dissolve' | 'cuts_only' | 'pu
 export type AutoClipMotionLevel = 'off' | 'gentle' | 'dynamic';
 export type AutoClipTargetMode = 'replace' | 'append';
 export type AutoClipMediaPriority = 'auto' | 'video_first' | 'photo_beats';
+export type AutoClipSourceOrder = 'library' | 'date_asc' | 'date_desc';
 export type AutoClipPresetId =
   | 'music_story'
   | 'cinema_flow'
@@ -65,6 +66,7 @@ export interface TrackStructureAnalysis {
   energySlope: number[];
   dropImpactBeats: number[];
   beatlessMelodicCues: number[];
+  melodicPhraseBeats?: number[];
   beatStrength?: number[];
   subBassFlux?: number[];
   vocalMelodyFlux?: number[];
@@ -137,6 +139,7 @@ export interface AutoClipGenerateConfig {
   targetDurationSec: number | null; // null = auto / full available span
   avoidAdjacentRepeat: boolean;
   shuffleOrder: boolean;
+  sourceOrder?: AutoClipSourceOrder;
   beatCenteredTransitions?: boolean;
   excludeEdgeSec?: number;
   mediaPriority?: AutoClipMediaPriority;
@@ -285,6 +288,7 @@ export const AUTO_CLIP_PRESETS: AutoClipPresetDef[] = [
       maxClipSec: 14.0,
       avoidAdjacentRepeat: true,
       shuffleOrder: false,
+      sourceOrder: 'date_asc',
       excludeEdgeSec: 5,
     },
   },
@@ -348,6 +352,7 @@ export const DEFAULT_AUTO_CLIP_CONFIG: AutoClipGenerateConfig = {
   targetDurationSec: null,
   avoidAdjacentRepeat: true,
   shuffleOrder: true,
+  sourceOrder: 'library',
   beatCenteredTransitions: true,
   excludeEdgeSec: 5,
   mediaPriority: 'auto',

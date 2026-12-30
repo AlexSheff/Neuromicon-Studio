@@ -274,6 +274,7 @@ export function useAutoEditing({
             startOffsetSec,
             avoidAdjacentRepeat: effectiveSyncCfg.avoidAdjacentRepeat,
             shuffleOrder: effectiveSyncCfg.shuffleOrder,
+            sourceOrder: effectiveSyncCfg.sourceOrder,
             excludeEdgeSec: effectiveSyncCfg.excludeEdgeSec ?? 5,
             excludeUsedUrls: isAppend ? excludeUsedUrls : undefined,
             excludeUsedContentKeys:

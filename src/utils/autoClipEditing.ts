@@ -307,6 +307,7 @@ export function planAutoClipsAroundLocked(
         startOffsetSec: 0,
         avoidAdjacentRepeat: autoCfg.avoidAdjacentRepeat,
         shuffleOrder: autoCfg.shuffleOrder,
+        sourceOrder: autoCfg.sourceOrder,
         excludeEdgeSec: autoCfg.excludeEdgeSec ?? 5,
         preferAvoidUrls: options.preferAvoidUrls,
         preferAvoidVideoRangesByUrl: options.preferAvoidVideoRangesByUrl,
@@ -390,6 +391,7 @@ export function planAutoClipsAroundLocked(
         startOffsetSec: gapStart,
         avoidAdjacentRepeat: autoCfg.avoidAdjacentRepeat,
         shuffleOrder: autoCfg.shuffleOrder,
+        sourceOrder: autoCfg.sourceOrder,
         excludeEdgeSec: autoCfg.excludeEdgeSec ?? 5,
         excludeUsedUrls: usedUrls,
         excludeUsedContentKeys:
@@ -529,6 +531,7 @@ export function planSectionRegeneration(
       startOffsetSec: safeStart,
       avoidAdjacentRepeat: autoCfg.avoidAdjacentRepeat,
       shuffleOrder: autoCfg.shuffleOrder,
+      sourceOrder: autoCfg.sourceOrder,
       excludeEdgeSec: autoCfg.excludeEdgeSec ?? 5,
       excludeUsedUrls: usedUrls,
       excludeUsedContentKeys:
