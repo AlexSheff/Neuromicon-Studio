@@ -990,8 +990,9 @@ export function analyzeMusicalStructure(
     beatSections[i] = bestLabel;
   }
 
-  // Enforce minimum dwell run length (>= 4 beats on normal tracks, >= 2 on short tracks)
-  const minRunBeats = isShort ? 2 : 4;
+  // Enforce minimum dwell run length (>= 8 beats / 2 bars on full tracks for micro-verses,
+  // while keeping genuine >= 4-beat buildup crescendos and truly silent beatless pockets intact).
+  const minRunBeats = isShort ? 2 : totalDur >= 45 ? 8 : 4;
   let runStart = 0;
   while (runStart < count) {
     let runEnd = runStart + 1;
@@ -1002,11 +1003,19 @@ export function analyzeMusicalStructure(
     if (runLen < minRunBeats && runStart > 0 && runEnd < count) {
       const prevType = beatSections[runStart - 1];
       const nextType = beatSections[runEnd];
+      let runAvgE = 0;
+      for (let k = runStart; k < runEnd; k++) runAvgE += phraseEnergy[k] ?? 0.5;
+      runAvgE /= Math.max(1, runLen);
+      const keepBuildup = beatSections[runStart] === 'buildup' && runLen >= 4;
+      const keepBeatless =
+        beatSections[runStart] === 'beatless' &&
+        !(prevType === 'outro' && nextType === 'outro') &&
+        (runAvgE < 0.14 || runLen >= (totalDur >= 45 ? 6 : 3));
       const replacement =
-        prevType === 'drop' || nextType === 'drop'
-          ? 'drop'
-          : beatSections[runStart] === 'beatless'
-            ? beatSections[runStart]
+        keepBuildup || keepBeatless
+          ? beatSections[runStart]
+          : prevType === 'drop' || nextType === 'drop'
+            ? 'drop'
             : prevType;
       for (let k = runStart; k < runEnd; k++) {
         beatSections[k] = replacement;
@@ -1056,22 +1065,31 @@ export function analyzeMusicalStructure(
     segStart = segEnd;
   }
 
-  // Detect true drop impact beats & beatless melodic/vocal cues
+  // Detect true drop impact beats & beatless melodic/vocal cues.
+  // Confirm energy stays elevated for the next 2 beats so drops INTO silence never register as impacts.
   const dropImpactBeats: number[] = [];
+  const minDropSpacing = isShort ? 4 : totalDur >= 45 ? 8 : 4;
   for (let i = 1; i < count; i++) {
     const prevSec = beatSections[i - 1];
     const curSec = beatSections[i];
-    const dE = (phraseEnergy[i] ?? 0.5) - (phraseEnergy[Math.max(0, i - 4)] ?? 0.5);
+    const curE = phraseEnergy[i] ?? 0.5;
+    const prevE = phraseEnergy[Math.max(0, i - 4)] ?? 0.5;
+    const fwd1 = phraseEnergy[Math.min(count - 1, i + 1)] ?? curE;
+    const fwd2 = phraseEnergy[Math.min(count - 1, i + 2)] ?? fwd1;
+    const fwdAvgE = (fwd1 + fwd2) * 0.5;
+    const dE = curE - prevE;
     const dPulse = (rhythmicPulse[i] ?? 0.5) - (rhythmicPulse[Math.max(0, i - 3)] ?? 0.5);
-    const isDropEntry = curSec === 'drop' && prevSec !== 'drop';
+    const energyStaysUp = fwdAvgE >= Math.max(0.32, curE * 0.60);
+    const isDropEntry = curSec === 'drop' && prevSec !== 'drop' && energyStaysUp;
     const isStructuralShift = (structuralNovelty[i] ?? 0) >= 0.72 && (beatStrength[i] ?? 0) >= 0.65;
     const isBarImpact =
       isDownbeat(i) &&
       curSec === 'drop' &&
-      (dE >= 0.22 || dPulse >= 0.28 || isStructuralShift) &&
-      (beatStrength[i] ?? onsetAccent[i] ?? 0) >= 0.62;
+      energyStaysUp &&
+      (dE >= 0.24 || dPulse >= 0.30 || isStructuralShift) &&
+      (beatStrength[i] ?? onsetAccent[i] ?? 0) >= 0.64;
     if (isDropEntry || isBarImpact) {
-      if (dropImpactBeats.length === 0 || i - dropImpactBeats[dropImpactBeats.length - 1] >= 4) {
+      if (dropImpactBeats.length === 0 || i - dropImpactBeats[dropImpactBeats.length - 1] >= minDropSpacing) {
         dropImpactBeats.push(i);
       }
     }

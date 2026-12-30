@@ -621,15 +621,17 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
               : punchyPalette[slotIdx % punchyPalette.length];
       }
     } else if (mode === 'auto_rhythm' || rhythm === 'auto') {
-      if (rhythm === 'smooth' || isCalmSection || slot.energy < 0.38) {
+      if (slot.isPreDrop && (slot.section === 'beatless' || slot.section === 'buildup') && slot.dur >= 1.6) {
+        trType = 'dip_black';
+      } else if (rhythm === 'smooth' || isCalmSection || slot.energy < 0.38) {
         trType = 'crossfade';
       } else if (editorialProfile === 'trailer' && slot.isPreDrop && slot.dur >= 1.2) {
         trType = 'dip_black';
       } else if (slot.energy >= 0.45 || slot.cutImpact >= 0.52) {
         const allowZoomTransition =
-          (!isImage || (slot.dur >= 1.85 && !isShortSlot)) &&
-          (slot.cutImpact >= 0.64 ||
-            ((slot.section === 'drop' || slot.energy >= 0.56) && slotIdx % 4 === 2));
+          (!isImage || (slot.dur >= 2.2 && !isShortSlot && slot.cutImpact >= 0.72)) &&
+          (slot.cutImpact >= 0.66 ||
+            ((slot.section === 'drop' || slot.energy >= 0.56) && !isImage && slotIdx % 4 === 2));
         trType = allowZoomTransition ? 'zoom_cross' : 'cut';
       } else if (
         asset.binItem.defaultTransitionOut &&
@@ -681,9 +683,9 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
 
     const slotIntensity = slot.intensity ?? slot.energy;
     const isCalmLyricalSlot = isCalmSection || (slotIntensity < 0.42 && !slot.isRising);
-    if (transitionStyle === 'musical' && isCalmLyricalSlot && !isImage && (mode === 'auto_rhythm' || rhythm === 'auto') && slot.dur >= 2.2) {
+    if (transitionStyle === 'musical' && isCalmLyricalSlot && !isImage && !slot.isPreDrop && (mode === 'auto_rhythm' || rhythm === 'auto') && slot.dur >= 2.2) {
       trType = 'crossfade';
-    } else if (transitionStyle === 'musical' && slot.isRising && slot.cutImpact >= 0.52 && slot.dur >= 1.5 && !isImage && (mode === 'auto_rhythm' || rhythm === 'auto')) {
+    } else if (transitionStyle === 'musical' && !isCalmSection && slot.isRising && slot.cutImpact >= 0.52 && slot.dur >= 1.5 && !isImage && (mode === 'auto_rhythm' || rhythm === 'auto')) {
       trType = slotIdx % 2 === 0 ? 'cut' : 'zoom_cross';
     }
 
@@ -707,7 +709,7 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
       editorialProfile === 'dream' ||
       editorialProfile === 'acoustic';
     const maxDissolveSec =
-      editorialProfile === 'dream' ? 0.72 : allowLongDissolve ? 0.58 : 0.32;
+      editorialProfile === 'dream' ? 0.85 : allowLongDissolve ? 0.68 : 0.36;
     const isWhipOrMotion =
       trType === 'wipe_right' || trType === 'slide' || trType === 'zoom_cross';
 
@@ -715,9 +717,9 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
       trType === 'cut'
         ? 0
         : trType === 'dip_black'
-          ? Number(Math.max(0.12, Math.min(0.24, beatSec * 0.45, slot.dur * 0.20)).toFixed(3))
+          ? Number(Math.max(0.16, Math.min(0.28, beatSec * 0.48, slot.dur * 0.22)).toFixed(3))
           : isWhipOrMotion
-            ? Number(Math.max(0.08, Math.min(0.135, beatSec * 0.26, slot.dur * 0.16)).toFixed(3))
+            ? Number(Math.max(0.09, Math.min(0.135, beatSec * 0.26, slot.dur * 0.16)).toFixed(3))
             : isSlowDissolve
               ? Number(
                   Math.max(
@@ -727,8 +729,8 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
                 )
               : Number(
                   Math.max(
-                    0.10,
-                    Math.min(0.20, beatSec * 0.35, slot.dur * 0.20)
+                    0.18,
+                    Math.min(0.34, beatSec * 0.55, slot.dur * 0.22)
                   ).toFixed(3)
                 );
 

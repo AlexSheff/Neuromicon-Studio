@@ -710,6 +710,78 @@ export function detectTrackBpmAndBeats(
     }
   }
 
+  // Dotted-eighth / 4:3 polyrhythm disambiguation:
+  // Synth arpeggios & delays often pulse at 4/3x the true quarter-note tempo (e.g. 139.7 vs 104.6 BPM).
+  // Compare lockedBpm against a refined 0.75x candidate using the exact onset comb score so we only
+  // fold down when the 3/4x pulse decisively matches the track's kicks and groove better.
+  if (lockedBpm >= 116 && lockedBpm * 0.75 >= 72) {
+    const curBeatSec = 60 / lockedBpm;
+    const curScore = scoreOnsetComb(curves, curBeatSec, bestPhase % curBeatSec, 0.22);
+    const center34 = lockedBpm * 0.75;
+    let best34Bpm = center34;
+    let best34Phase = 0;
+    let best34Score = -1;
+    const coarseSteps34 = 24; // +-1.20 BPM in 0.05 BPM steps
+    for (let bi = -coarseSteps34; bi <= coarseSteps34; bi++) {
+      const cb = Math.max(70, Math.min(188, center34 + bi * 0.05));
+      const cbs = 60 / cb;
+      const phCount = Math.max(1, Math.min(totalSteps, Math.round(cbs / hopSec)));
+      for (let ph = 0; ph < phCount; ph += 2) {
+        const cph = ph * hopSec;
+        const sc = scoreOnsetComb(curves, cbs, cph, 0.24);
+        if (sc > best34Score) {
+          best34Score = sc;
+          best34Bpm = cb;
+          best34Phase = cph;
+        }
+      }
+    }
+    // Fine 0.01 BPM & 2ms lock around best 3/4x candidate (neighborWeight=0 for razor-sharp phase lock)
+    const fine34Center = best34Bpm;
+    const fine34Phase = best34Phase;
+    let ultra34Score = -1;
+    let ultra34Comb = -1;
+    for (let bi = -32; bi <= 32; bi++) {
+      const cb = Math.max(70, Math.min(188, fine34Center + bi * 0.01));
+      const cbs = 60 / cb;
+      for (let dMs = -14; dMs <= 14; dMs += 2) {
+        const cph = ((fine34Phase + dMs * 0.001) % cbs + cbs) % cbs;
+        const scSharp = scoreOnsetComb(curves, cbs, cph, 0);
+        if (scSharp > ultra34Score) {
+          ultra34Score = scSharp;
+          ultra34Comb = scoreOnsetComb(curves, cbs, cph, 0.22);
+          best34Bpm = cb;
+          best34Phase = cph;
+        }
+      }
+    }
+    // Require a clear onset-comb win (>=10%) OR stronger low-end kick lock (>=16%) to override 1x
+    let curLow = 0;
+    let curHits = 0;
+    for (let t = bestPhase % curBeatSec; t < clipDuration; t += curBeatSec) {
+      const idx = Math.max(0, Math.min(totalSteps - 1, Math.round(t / hopSec)));
+      curLow += Math.max(lowOnsets[Math.max(0, idx - 1)], lowOnsets[idx], lowOnsets[Math.min(totalSteps - 1, idx + 1)]);
+      curHits++;
+    }
+    let low34 = 0;
+    let hits34 = 0;
+    const beatSec34 = 60 / best34Bpm;
+    for (let t = best34Phase; t < clipDuration; t += beatSec34) {
+      const idx = Math.max(0, Math.min(totalSteps - 1, Math.round(t / hopSec)));
+      low34 += Math.max(lowOnsets[Math.max(0, idx - 1)], lowOnsets[idx], lowOnsets[Math.min(totalSteps - 1, idx + 1)]);
+      hits34++;
+    }
+    const curLowAvg = curHits > 0 ? curLow / curHits : 0;
+    const low34Avg = hits34 > 0 ? low34 / hits34 : 0;
+    if (
+      ultra34Comb >= curScore * 1.10 ||
+      (ultra34Comb >= curScore * 1.02 && low34Avg >= curLowAvg * 1.16)
+    ) {
+      lockedBpm = best34Bpm;
+      bestPhase = best34Phase;
+    }
+  }
+
   const lockedBeatSec = Number((60 / lockedBpm).toFixed(5));
   const bpm = Math.round(lockedBpm);
   const beatSec = lockedBeatSec;
@@ -731,8 +803,8 @@ export function detectTrackBpmAndBeats(
   }
 
   const beatStepsExact = Math.max(4, beatSec / hopSec);
-  const minPrevStep = Math.max(4, Math.round(beatStepsExact * 0.72));
-  const maxPrevStep = Math.max(minPrevStep + 2, Math.round(beatStepsExact * 1.38));
+  const minPrevStep = Math.max(4, Math.round(beatStepsExact * 0.78));
+  const maxPrevStep = Math.max(minPrevStep + 2, Math.round(beatStepsExact * 1.28));
   const minInitStep = Math.min(totalSteps - 1, Math.round(beatStepsExact * 1.45));
   const normScale = Math.max(0.03, activeOnsetMean * 1.6);
 
@@ -744,13 +816,13 @@ export function detectTrackBpmAndBeats(
 
   const dpScore = new Float64Array(totalSteps);
   const prevBeat = new Int32Array(totalSteps).fill(-1);
-  const tempoPenaltyWeight = 11.5;
+  const tempoPenaltyWeight = 18.0;
 
   for (let s = 0; s < totalSteps; s++) {
     const t = s * hopSec;
     const cycles = (t - bestPhase) / beatSec;
     const distSteps = Math.abs(cycles - Math.round(cycles)) * beatStepsExact;
-    const phaseGuide = distSteps < 2.2 ? (1 - distSteps / 2.2) * 0.11 : 0;
+    const phaseGuide = distSteps < 2.2 ? (1 - distSteps / 2.2) * 0.22 : 0;
     const localScore = dpOnset[s] + phaseGuide;
 
     let bestPrev = -1;

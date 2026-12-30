@@ -695,23 +695,24 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
             ? [12, 16, 8, 20]
             : hasRealAudioSignals
               ? curMelody >= 0.58
-                ? [8, 6, 12, 4]
-                : [12, 8, 6, 16]
+                ? [8, 4, 12]
+                : [8, 12, 4, 16]
               : [8, 6, 12, 4]
         );
       } else if (rawEnergy < 0.64) {
         preferredOrder = scaleSteps(
           hasRealAudioSignals && curMelody >= 0.62 && curVocal >= 0.52
-            ? [4, 6, 8, 12]
+            ? [4, 8, 12]
             : avgTargetPerFile >= 9
-              ? [8, 6, 12, 4]
-              : [6, 8, 4, 12]
+              ? [8, 4, 12]
+              : [4, 6, 8, 12]
         );
       } else {
-        preferredOrder = scaleSteps([4, 8, 6, 12]);
+        preferredOrder = scaleSteps(totalSpanSec >= 40 ? [4, 8, 2] : [4, 8, 6, 12]);
       }
     }
 
+    const isPhotoOnlyBin = !hasMixedPool && poolImages.length > 0 && uniqueVideoContentKeysCount === 0;
     const effectiveMinBound = allowShortPhotoPunch
       ? Math.min(
           minClipBound,
@@ -727,8 +728,9 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     const minSteps = Math.max(1, Math.ceil(effectiveMinBound / beatSec - 0.05));
     const maxSteps = Math.max(minSteps, Math.floor(maxClipBound / beatSec + 0.05));
     // Strong lyrical-to-epic phrase contrast in `auto` rhythm:
-    // calm/lyrical themes breathe up to ~9.5s while high-intensity/accelerating climaxes tighten to ~3.6–4.4s.
-    const naturalCapSec =
+    // calm/lyrical video themes breathe up to ~9.5s; full-length photo-only bins cap at 2 bars calm / 1–2 bars active
+    // so static photos never freeze for 10s across major drops.
+    const rawNaturalCapSec =
       rhythm === 'smooth' || editorialProfile === 'dream' || editorialProfile === 'cinema_flow' || section === 'beatless'
         ? maxClipBound
         : isLyricalTheme
@@ -742,6 +744,19 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
                 : section === 'drop' || rawEnergy >= 0.72
                   ? Math.min(maxClipBound, 4.4)
                   : Math.min(maxClipBound, 6.2);
+    const photoOnlyCapSec =
+      isPhotoOnlyBin &&
+      totalSpanSec >= 40 &&
+      rhythm === 'auto' &&
+      editorialProfile !== 'dream' &&
+      editorialProfile !== 'cinema_flow'
+        ? section === 'beatless' || section === 'intro' || section === 'outro' || isLyricalTheme
+          ? Math.max(barBeats * beatSec * 2, 4.6)
+          : section === 'drop' || rawEnergy >= 0.66
+            ? Math.max(barBeats * beatSec * 1.15, 2.5)
+            : Math.max(barBeats * beatSec * 1.6, 3.8)
+        : rawNaturalCapSec;
+    const naturalCapSec = Math.min(rawNaturalCapSec, photoOnlyCapSec);
     const naturalMaxSteps = Math.max(minSteps, Math.min(maxSteps, Math.floor(naturalCapSec / beatSec + 0.15)));
     const clampedPreferred = Array.from(
       new Set(preferredOrder.map((s) => Math.max(minSteps, Math.min(maxSteps, s))))
@@ -765,6 +780,7 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     if (
       !isGridOnlySync &&
       arrangementDynamics >= 0.3 &&
+      (section === 'beatless' || section === 'intro' || section === 'outro') &&
       nextMelodyDelta >= minSteps &&
       nextMelodyDelta <= maxDirectDropStep &&
       rhythm !== 'beats_1'
@@ -780,7 +796,13 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
         if (s >= minSteps) candSet.add(s);
       }
       const stepSix = 6 * beatSubdiv;
-      if (!isShortSpan && naturalMaxSteps >= stepSix && minSteps <= stepSix && rhythm !== 'smooth') {
+      if (
+        !isShortSpan &&
+        (!isPhotoOnlyBin || totalSpanSec < 40 || minSteps > barBeats) &&
+        naturalMaxSteps >= stepSix &&
+        minSteps <= stepSix &&
+        rhythm !== 'smooth'
+      ) {
         candSet.add(stepSix);
       }
     }
@@ -798,20 +820,20 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       section !== 'buildup' &&
       !(isShortSpan && rawEnergy >= 0.66 && rhythm === 'auto')
     ) {
-      const barOrHalfBar = candidates.filter((s) => {
+      const barOrBoundary = candidates.filter((s) => {
         if (
           s === nextDropDelta ||
           s === nextBoundaryDelta ||
-          (s === nextMelodyDelta && (isMelodicContext || melodyScoreAt(bIdx + s) >= 0.68))
+          (s === nextMelodyDelta && (isMelodicContext || melodyScoreAt(bIdx + s) >= 0.72))
         ) {
           return true;
         }
         const nextIdx = Math.min(beatTimes.length - 1, bIdx + s);
         const halfBar = ((nextIdx - barAnchorIdx) % halfBarBeats + halfBarBeats) % halfBarBeats === 0;
-        return isDownbeatIndex(nextIdx) || (s === 6 * beatSubdiv && halfBar);
+        return isDownbeatIndex(nextIdx) || ((!isPhotoOnlyBin || totalSpanSec < 40) && s === 6 * beatSubdiv && halfBar);
       });
-      if (barOrHalfBar.length > 0) {
-        candidates = barOrHalfBar;
+      if (barOrBoundary.length > 0) {
+        candidates = barOrBoundary;
       }
     }
 
