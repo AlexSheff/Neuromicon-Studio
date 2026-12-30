@@ -130,6 +130,7 @@ export function computeBeatMusicalAccents(
   vocalPresence: number[];
   beatStrength: number[];
   structuralNovelty: number[];
+  pitchHeight: number[];
 } {
   const count = beatTimes.length;
   if (count === 0) {
@@ -142,6 +143,7 @@ export function computeBeatMusicalAccents(
       vocalPresence: [],
       beatStrength: [],
       structuralNovelty: [],
+      pitchHeight: [],
     };
   }
 
@@ -154,6 +156,7 @@ export function computeBeatMusicalAccents(
     const vocalPresence = beatTimes.map(() => 0.45);
     const beatStrength = onsetAccent.map((o, i) => Math.max(o, melodicNovelty[i] * 0.85));
     const structuralNovelty = beatTimes.map((_, i) => (i > 0 && i % 16 === 0 ? 0.88 : i % 8 === 0 ? 0.48 : 0.15));
+    const pitchHeight = beatTimes.map(() => 0.5);
     return {
       onsetAccent,
       melodicNovelty,
@@ -163,6 +166,7 @@ export function computeBeatMusicalAccents(
       vocalPresence,
       beatStrength,
       structuralNovelty,
+      pitchHeight,
     };
   }
 
@@ -216,6 +220,9 @@ export function computeBeatMusicalAccents(
   const rawHighFlux = new Array<number>(count).fill(0);
   const rawVocalPresence = new Array<number>(count).fill(0);
   const rawBeatStrength = new Array<number>(count).fill(0);
+  const rawPitchHeight = new Array<number>(count).fill(0);
+  const centLoBin = Math.max(1, Math.floor(150 / binHz));
+  const centHiBin = Math.min(mags.length - 1, Math.ceil(Math.min(4800, sampleRate * 0.44) / binHz));
   const totalSamples = monoData.length;
 
   const sampleWindowedFft = (centerTimeSec: number, out: Float32Array) => {
@@ -348,6 +355,22 @@ export function computeBeatMusicalAccents(
       leadSemi[i] = 12 * Math.log2(peakFreq / 440);
       leadConf[i] = Math.max(0, Math.min(1, (leadPeakVal / (leadMean * 3.2))));
     }
+
+    // Log-frequency spectral centroid (150-4800 Hz) + confident lead register catches rising tones & key lifts
+    let centLogNum = 0;
+    let centDen = 1e-6;
+    for (let k = centLoBin; k <= centHiBin; k++) {
+      const m = mags[k];
+      if (m <= 1e-6) continue;
+      const w = m * m;
+      centLogNum += Math.log2(Math.max(55, k * binHz)) * w;
+      centDen += w;
+    }
+    const specCentroidOct = centLogNum / centDen; // ~7.2 (150 Hz) .. ~12.2 (4800 Hz)
+    const specCentNorm = Math.max(0, Math.min(1, (specCentroidOct - 7.3) / 4.2));
+    const leadOctNorm = Math.max(0, Math.min(1, (leadSemi[i] + 15) / 36));
+    const leadWeight = Math.min(0.55, Math.max(0, leadConf[i] * 0.55));
+    rawPitchHeight[i] = specCentNorm * (1 - leadWeight) + leadOctNorm * leadWeight;
 
     const tonalVocMeanE = tonalVocEnergy / Math.max(1, vocHi - vocLo + 1);
     const tonalVocMeanF = tonalVocFlux / Math.max(1, vocHi - vocLo + 1);
@@ -519,6 +542,21 @@ export function computeBeatMusicalAccents(
     }
   }
 
+  const normPitch = normalizeScores01(rawPitchHeight);
+  const smoothPitch = normPitch.map((_, idx) => {
+    let acc = 0;
+    let w = 0;
+    for (let k = -1; k <= 1; k++) {
+      const j = idx + k;
+      if (j >= 0 && j < normPitch.length) {
+        const wt = k === 0 ? 2 : 1;
+        acc += normPitch[j] * wt;
+        w += wt;
+      }
+    }
+    return w > 0 ? acc / w : 0.5;
+  });
+
   return {
     onsetAccent: normalizeScores01(rawOnset),
     melodicNovelty: normalizeScores01(rawMelody),
@@ -528,6 +566,7 @@ export function computeBeatMusicalAccents(
     vocalPresence: normalizeScores01(rawVocalPresence),
     beatStrength: normalizeScores01(rawBeatStrength),
     structuralNovelty: normalizeScores01(rawStructural),
+    pitchHeight: smoothPitch,
   };
 }
 
@@ -587,6 +626,11 @@ export function analyzeMusicalStructure(
     shortRmsEnvelope: [],
     shortRmsStepSec: 0.03,
     smoothedEnergyCurve: [],
+    pitchHeight: [],
+    pitchSlope: [],
+    eventDensity: [],
+    densitySlope: [],
+    intensityCurve: [],
   };
   if (count === 0) return empty;
 
@@ -606,6 +650,7 @@ export function analyzeMusicalStructure(
     vocalPresence,
     beatStrength,
     structuralNovelty,
+    pitchHeight,
   } = computeBeatMusicalAccents(beatTimes, trimStart, monoData, sampleRate);
 
   // Short-window RMS (~30ms resolution) & ~1.5s smoothed energy envelope
@@ -736,13 +781,126 @@ export function analyzeMusicalStructure(
     }
   }
 
-  // Per-beat smoothed energy slope over +/- 3..4 beats to catch slowdowns & crescendos cleanly
+  // Sub-beat event density (catches 8th->16th note accelerations, rolls & epic ostinatos inside a fixed BPM grid)
+  const eventDensity = new Array<number>(count).fill(0.5);
+  if (hasAudioSignal && monoData && sampleRate) {
+    const totalSamples = monoData.length;
+    const rawDensity = new Array<number>(count).fill(0);
+    const subWinSec = 0.035;
+    for (let i = 0; i < count; i++) {
+      const bt = beatTimes[i];
+      const nextBt =
+        i + 1 < count
+          ? beatTimes[i + 1]
+          : bt + (i > 0 ? beatTimes[i] - beatTimes[i - 1] : 0.5);
+      const bDur = Math.max(0.16, nextBt - bt);
+      const subCount = Math.max(4, Math.min(20, Math.round(bDur / subWinSec)));
+      const subRms = new Float32Array(subCount);
+      let meanRms = 0;
+      for (let sub = 0; sub < subCount; sub++) {
+        const t0 = trimStart + bt + (bDur * sub) / subCount;
+        const t1 = trimStart + bt + (bDur * (sub + 1)) / subCount;
+        const s0 = Math.max(0, Math.min(totalSamples - 1, Math.floor(t0 * sampleRate)));
+        const s1 = Math.max(s0 + 1, Math.min(totalSamples, Math.floor(t1 * sampleRate)));
+        const stride = Math.max(1, Math.floor((s1 - s0) / 36));
+        let sq = 0;
+        let n = 0;
+        for (let s = s0; s < s1; s += stride) {
+          const v = monoData[s];
+          sq += v * v;
+          n++;
+        }
+        const r = Math.sqrt(sq / Math.max(1, n));
+        subRms[sub] = r;
+        meanRms += r;
+      }
+      meanRms /= subCount;
+      let posFlux = 0;
+      let spikes = 0;
+      for (let sub = 1; sub < subCount; sub++) {
+        const diff = subRms[sub] - subRms[sub - 1];
+        if (diff > 0) {
+          posFlux += diff;
+          if (diff > Math.max(0.022, meanRms * 0.32)) {
+            spikes++;
+          }
+        }
+      }
+      const normFlux = posFlux / Math.max(0.03, meanRms * 0.9 + 0.04);
+      const eWeight = 0.25 + 0.75 * (phraseEnergy[i] ?? 0.5);
+      // Include beat attack pulse lightly so dense kick drops never collapse to 0 density
+      rawDensity[i] =
+        ((spikes / Math.max(1, bDur)) * 0.5 + normFlux * 0.35 + (rhythmicPulse[i] ?? 0) * 0.35) *
+        eWeight;
+    }
+    const normDens = normalizeScores01(rawDensity);
+    for (let i = 0; i < count; i++) {
+      let acc = 0;
+      let w = 0;
+      for (let k = -1; k <= 1; k++) {
+        const j = i + k;
+        if (j >= 0 && j < count) {
+          const wt = k === 0 ? 2 : 1;
+          acc += normDens[j] * wt;
+          w += wt;
+        }
+      }
+      eventDensity[i] = w > 0 ? acc / w : 0.5;
+    }
+  } else {
+    for (let i = 0; i < count; i++) {
+      eventDensity[i] = phraseEnergy[i] ?? 0.5;
+    }
+  }
+
+  // Per-beat smoothed energy, pitch-height & density slopes (blend local +/-3 with macro +/-7 for epic builds)
   const energySlope = new Array<number>(count).fill(0);
+  const pitchSlope = new Array<number>(count).fill(0);
+  const densitySlope = new Array<number>(count).fill(0);
+  const intensityCurve = new Array<number>(count).fill(0.5);
+
+  const avgWindow = (arr: number[], a: number, b: number): number => {
+    const lo = Math.max(0, a);
+    const hi = Math.min(arr.length - 1, b);
+    if (hi < lo) return 0.5;
+    let sum = 0;
+    for (let k = lo; k <= hi; k++) sum += arr[k] ?? 0.5;
+    return sum / (hi - lo + 1);
+  };
+
   for (let i = 0; i < count; i++) {
     const back = Math.max(0, i - 3);
     const fwd = Math.min(count - 1, i + 3);
     const span = Math.max(1, fwd - back);
-    energySlope[i] = ((phraseEnergy[fwd] ?? 0.5) - (phraseEnergy[back] ?? 0.5)) / span;
+    const localESlope = ((phraseEnergy[fwd] ?? 0.5) - (phraseEnergy[back] ?? 0.5)) / span;
+    const mBack = Math.max(0, i - 7);
+    const mFwd = Math.min(count - 1, i + 7);
+    const mSpan = Math.max(1, mFwd - mBack);
+    const macroESlope = ((phraseEnergy[mFwd] ?? 0.5) - (phraseEnergy[mBack] ?? 0.5)) / mSpan;
+    energySlope[i] = localESlope * 0.6 + macroESlope * 0.4;
+
+    if (hasAudioSignal) {
+      const pTrail = avgWindow(pitchHeight, i - 6, Math.max(0, i - 1));
+      const pLead = avgWindow(pitchHeight, i, i + 6);
+      pitchSlope[i] = Math.max(-1, Math.min(1, pLead - pTrail));
+
+      const dTrail = avgWindow(eventDensity, i - 5, Math.max(0, i - 1));
+      const dLead = avgWindow(eventDensity, i, i + 5);
+      densitySlope[i] = Math.max(-1, Math.min(1, dLead - dTrail));
+
+      intensityCurve[i] = Math.max(
+        0,
+        Math.min(
+          1,
+          (phraseEnergy[i] ?? 0.5) * 0.40 +
+            (rhythmicPulse[i] ?? 0.5) * 0.22 +
+            (eventDensity[i] ?? 0.5) * 0.20 +
+            (pitchHeight[i] ?? 0.5) * 0.18
+        )
+      );
+    } else {
+      intensityCurve[i] = phraseEnergy[i] ?? 0.5;
+    }
   }
 
   // Raw per-beat label classification
@@ -758,9 +916,22 @@ export function analyzeMusicalStructure(
     const bass = subBassDrive[i] ?? 0.5;
     const voc = vocalPresence[i] ?? 0.35;
     const slope = energySlope[i] ?? 0;
+    const pHeight = pitchHeight[i] ?? 0.5;
+    const pSlope = pitchSlope[i] ?? 0;
+    const dens = eventDensity[i] ?? 0.5;
+    const dSlope = densitySlope[i] ?? 0;
+    const inten = intensityCurve[i] ?? e;
     const fwdIdx = Math.min(count - 1, i + (isShort ? 3 : 6));
     const fwdEnergy = phraseEnergy[fwdIdx] ?? e;
     const fwdPulse = rhythmicPulse[fwdIdx] ?? pulse;
+    const fwdInten = intensityCurve[fwdIdx] ?? inten;
+
+    const isRisingEpicBuild =
+      hasAudioSignal &&
+      e < 0.80 &&
+      ((pSlope >= 0.08 && dSlope >= 0.08 && (fwdEnergy >= 0.46 || fwdInten - inten >= 0.08)) ||
+        (dSlope >= 0.14 && fwdEnergy >= 0.48 && (fwdInten >= 0.50 || pSlope >= 0.04)) ||
+        (slope >= 0.022 && fwdEnergy >= 0.54 && fwdPulse >= 0.45 && fwdInten - inten >= 0.12));
 
     if (progress <= (isShort ? 0.24 : 0.16) && e < 0.56 && (pulse < 0.55 || e < 0.42)) {
       rawSections[i] = 'intro';
@@ -770,21 +941,23 @@ export function analyzeMusicalStructure(
       hasAudioSignal &&
       ((pulse < 0.24 && bass < 0.34) ||
         (e < 0.26 && pulse < 0.35) ||
-        (voc >= 0.72 && bass < 0.28 && pulse < 0.32))
+        (voc >= 0.72 && bass < 0.28 && pulse < 0.32 && pSlope < 0.09))
     ) {
-      // Quiet, beatless breakdown, or ambient vocal pocket
+      // Quiet, lyrical/beatless breakdown, or ambient vocal pocket
       rawSections[i] = 'beatless';
     } else if (
-      ((slope >= 0.032 && fwdEnergy - e >= 0.14 && fwdEnergy >= 0.58 && e < 0.78) ||
-        (slope >= 0.02 && fwdPulse - pulse >= 0.42 && pulse < 0.45)) &&
-      fwdPulse >= 0.52
+      isRisingEpicBuild ||
+      (((slope >= 0.030 && fwdEnergy - e >= 0.13 && fwdEnergy >= 0.56 && e < 0.78) ||
+        (slope >= 0.018 && fwdPulse - pulse >= 0.38 && pulse < 0.46)) &&
+        fwdPulse >= 0.50)
     ) {
       rawSections[i] = 'buildup';
     } else if (
       (e >= 0.68 && (pulse >= 0.32 || !hasAudioSignal)) ||
       (e >= 0.58 && (pulse >= 0.45 || !hasAudioSignal)) ||
       (pulse >= 0.62 && bass >= 0.55) ||
-      (pulse >= 0.72 && bass >= 0.42)
+      (pulse >= 0.72 && bass >= 0.42) ||
+      (hasAudioSignal && e >= 0.62 && pHeight >= 0.68 && dens >= 0.56 && slope <= 0.025)
     ) {
       rawSections[i] = 'drop';
     } else if (!hasAudioSignal && e < 0.35) {
@@ -958,6 +1131,11 @@ export function analyzeMusicalStructure(
     shortRmsEnvelope,
     shortRmsStepSec,
     smoothedEnergyCurve,
+    pitchHeight,
+    pitchSlope,
+    eventDensity,
+    densitySlope,
+    intensityCurve,
   };
 }
 

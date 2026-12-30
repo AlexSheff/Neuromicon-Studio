@@ -482,7 +482,9 @@ export function generateAutoClipPlan(
       return false;
     }
     if (isShortSlot && !isCalmFlow) return true;
-    if (isSharpAccent && slot.dur <= effectiveMaxPhotoSec + 0.02) return true;
+    if (isSharpAccent && !isCalmFlow && slot.dur <= Math.min(effectiveMaxPhotoSec, shortBeatMaxSec + 0.05)) {
+      return true;
+    }
     if (slot.section === 'buildup') {
       return slot.dur <= Math.min(effectiveMaxPhotoSec, musicalBeatSec * 2.1);
     }
@@ -517,17 +519,23 @@ export function generateAutoClipPlan(
       ): number => {
         if (stream.length === 0) return -1;
         const limit = wrap ? stream.length : Math.max(0, stream.length - startIdx);
+        let bestIdx = -1;
+        let bestUsage = Infinity;
         for (let off = 0; off < limit; off++) {
           const idx = wrap ? (startIdx + off) % stream.length : startIdx + off;
           const cand = stream[idx];
           if (respectNoAdj && avoidAdjacentRepeat && uniqueKeyCount > 1 && cand.contentKey === lastContentKey) {
             continue;
           }
-          if (canAssetFitUnused(cand, dur, preferTrimmed, true)) {
-            return idx;
+          if (!canAssetFitUnused(cand, dur, preferTrimmed, true)) continue;
+          const uses = usageCountByKey.get(cand.contentKey) ?? 0;
+          if (!wrap || uses === 0) return idx;
+          if (uses < bestUsage) {
+            bestUsage = uses;
+            bestIdx = idx;
           }
         }
-        return -1;
+        return bestIdx;
       };
       const hasAnyUnusedInStream = (stream: PoolAsset[], minDur: number): boolean =>
         stream.some(
@@ -651,6 +659,8 @@ export function generateAutoClipPlan(
             const pickFallback = (stream: PoolAsset[], startIdx: number): StreamPick | null => {
               if (stream.length === 0) return null;
               for (const pt of [true, false]) {
+                let bestPick: StreamPick | null = null;
+                let bestUsage = Infinity;
                 for (let off = 0; off < stream.length; off++) {
                   const idx = (startIdx + off) % stream.length;
                   const cand = stream[idx];
@@ -658,9 +668,14 @@ export function generateAutoClipPlan(
                     continue;
                   }
                   if (cand.kind === 'image' || isTrimmedOk(cand, slot.dur, pt)) {
-                    return { asset: cand, stream: cand.kind, idx };
+                    const uses = usageCountByKey.get(cand.contentKey) ?? 0;
+                    if (uses < bestUsage) {
+                      bestUsage = uses;
+                      bestPick = { asset: cand, stream: cand.kind, idx };
+                    }
                   }
                 }
+                if (bestPick) return bestPick;
               }
               return null;
             };
@@ -683,11 +698,26 @@ export function generateAutoClipPlan(
                   continue;
                 }
               }
-              fbPick = pickFallback(fbStreamSecond, fbCursorSecond) ?? {
-                asset: pool[0],
-                stream: pool[0].kind,
-                idx: 0,
-              };
+              fbPick = pickFallback(fbStreamSecond, fbCursorSecond);
+            }
+            if (!fbPick) {
+              // Last-resort balanced non-adjacent pick across whole pool (never spam pool[0])
+              let bestIdx = 0;
+              let bestScore = Infinity;
+              for (let off = 0; off < pool.length; off++) {
+                const cand = pool[off];
+                const adjPen = avoidAdjacentRepeat && uniqueKeyCount > 1 && cand.contentKey === lastContentKey ? 1000 : 0;
+                const uses = usageCountByKey.get(cand.contentKey) ?? 0;
+                const distPen = Math.max(0, 6 - getMinSlotDist(cand.contentKey, placements.length));
+                const score = adjPen + uses * 10 + distPen;
+                if (score < bestScore) {
+                  bestScore = score;
+                  bestIdx = off;
+                }
+              }
+              const fbAsset = pool[bestIdx];
+              const streamIdx = fbAsset.kind === 'video' ? poolVideos.indexOf(fbAsset) : poolImages.indexOf(fbAsset);
+              fbPick = { asset: fbAsset, stream: fbAsset.kind, idx: Math.max(0, streamIdx) };
             }
             if (fbPick.stream === 'video' && poolVideos.length > 0) {
               nextVidIdx = (fbPick.idx + 1) % poolVideos.length;
@@ -1100,15 +1130,38 @@ export function generateAutoClipPlan(
       const neverUsed = candidates.filter((e) => (usageCountByKey.get(e.contentKey) ?? 0) === 0);
       const base = neverUsed.length > 0 ? neverUsed : candidates;
       if (strictSingleUse && neverUsed.length === 0 && base.length > 1) {
-        // Balance remaining unused span with slot distance so one long video never clumps at the end
+        // Balance remaining unused span, slot distance, AND prior usage count so no single long video dominates
         const sortedByRem = [...base].sort((a, b) => {
           const distA = Math.min(8, getMinSlotDist(a.contentKey, placements.length));
           const distB = Math.min(8, getMinSlotDist(b.contentKey, placements.length));
-          const scoreB = getUnusedRemainingSec(b) * 0.55 + distB * 2.2;
-          const scoreA = getUnusedRemainingSec(a) * 0.55 + distA * 2.2;
+          const usesA = usageCountByKey.get(a.contentKey) ?? 0;
+          const usesB = usageCountByKey.get(b.contentKey) ?? 0;
+          const scoreB = getUnusedRemainingSec(b) * 0.45 + distB * 2.8 - usesB * 3.0;
+          const scoreA = getUnusedRemainingSec(a) * 0.45 + distA * 2.8 - usesA * 3.0;
           return scoreB - scoreA;
         });
-        const topPool = sortedByRem.slice(0, Math.max(2, Math.ceil(sortedByRem.length * 0.68)));
+        const topPool = sortedByRem.slice(0, Math.max(2, Math.ceil(sortedByRem.length * 0.65)));
+        return pickShuffledAsset(
+          topPool,
+          slot,
+          placements.length,
+          lastKey,
+          null,
+          last2Key,
+          null,
+          last3Key,
+          null
+        );
+      }
+      // In uniqueVideoSourceOnly mode, match longer video files to longer phrase slots
+      // so consecutive regenerations achieve consistently high coverage instead of shrinking.
+      if (uniqueVideoSourceOnly && base.length > 1 && base.every((e) => e.kind === 'video')) {
+        const sortedByFit = [...base].sort((a, b) => {
+          const remA = getUnusedRemainingSec(a);
+          const remB = getUnusedRemainingSec(b);
+          return slot.dur >= 3.8 ? remB - remA : remA - remB;
+        });
+        const topPool = sortedByFit.slice(0, Math.max(2, Math.ceil(sortedByFit.length * 0.65)));
         return pickShuffledAsset(
           topPool,
           slot,
@@ -1198,19 +1251,32 @@ export function generateAutoClipPlan(
       };
       let eligible = filterByMixedPriority(rawEligible, slot, false, mixCtx);
 
-      // Distribute the one-shot video pool through the arrangement instead of consuming all video sources early.
+      // Distribute the one-shot video pool through the arrangement instead of consuming all video sources early,
+      // while never shattering calm/long lyrical slots into short photos or leaving long photo walls unbroken.
       if (uniqueVideoSourceOnly && hasMixedPool && excludedSourceKeys.size === 0) {
         const uniqueVideoKeys = new Set(poolVideos.map((video) => video.contentKey));
         const usedVideoKeys = [...uniqueVideoKeys].filter((key) => (usageCountByKey.get(key) ?? 0) > 0).length;
         const expectedVideoKeys = uniqueVideoKeys.size * Math.min(1, slot.startSec / Math.max(1, targetLimit));
         const fittingVideos = rawEligible.filter((entry) => entry.kind === 'video');
         const fittingPhotos = rawEligible.filter((entry) => entry.kind === 'image');
-        if (usedVideoKeys > expectedVideoKeys + 0.05 && fittingPhotos.length > 0) {
+        const slotCanHoldPhotoCleanly =
+          (!hasExplicitMaxPhotoSec || slot.dur <= effectiveMaxPhotoSec + 0.05) &&
+          slot.section !== 'beatless';
+        const maxAllowedPhotoRun = Math.max(
+          4,
+          Math.min(7, Math.ceil(totalImg / Math.max(1, uniqueVideoKeys.size)) + 1)
+        );
+        const shouldBreakPhotoRun =
+          mediaPriority !== 'photo_beats' &&
+          tailConsecPhotos >= maxAllowedPhotoRun &&
+          fittingVideos.length > 0;
+        if (shouldBreakPhotoRun) {
+          eligible = fittingVideos;
+        } else if (usedVideoKeys > expectedVideoKeys + 0.05 && fittingPhotos.length > 0 && slotCanHoldPhotoCleanly) {
           eligible = fittingPhotos;
         } else if (expectedVideoKeys > usedVideoKeys + 0.75 && fittingVideos.length > 0) {
           eligible = fittingVideos;
         }
-
       }
 
       // Showcase unused photos on crisp punch cuts proportionally across the track without 3.27 <-> 1.09 ping-pong
@@ -1875,8 +1941,26 @@ export function generateAutoClipPlan(
       }
     }
     const poolStage1 = nonAdj.length > 0 ? nonAdj : candidates;
-    const minUsage = Math.min(...poolStage1.map((e) => usageCountByKey.get(e.contentKey) ?? 0));
-    const leastUsed = poolStage1
+    let balancedStage1 = poolStage1;
+    // In fallback Pass B, prevent one small media kind (e.g. 3 videos or 3 photos) from repeating
+    // heavily while the other kind sits significantly less used.
+    if (hasMixedPool) {
+      const prefMin = Math.min(...poolStage1.map((e) => usageCountByKey.get(e.contentKey) ?? 0));
+      const prefKind = poolStage1[0]?.kind;
+      if (prefMin >= 1 && prefKind) {
+        const altNonAdj = pool.filter((e) => {
+          if (e.kind === prefKind) return false;
+          if (avoidAdjacentRepeat && (e.contentKey === prevKey || e.contentKey === nextKey)) return false;
+          if (e.kind === 'image' && (!isShortBeatSlot(slot) || slot.dur > effectiveMaxPhotoSec + 0.05)) return false;
+          return (usageCountByKey.get(e.contentKey) ?? 0) <= prefMin - 2;
+        });
+        if (altNonAdj.length > 0) {
+          balancedStage1 = altNonAdj;
+        }
+      }
+    }
+    const minUsage = Math.min(...balancedStage1.map((e) => usageCountByKey.get(e.contentKey) ?? 0));
+    const leastUsed = balancedStage1
       .filter((e) => (usageCountByKey.get(e.contentKey) ?? 0) === minUsage)
       .sort((a, b) => getMinSlotDist(b.contentKey, i) - getMinSlotDist(a.contentKey, i));
     const nonPingPong2 = leastUsed.filter(
@@ -1892,7 +1976,7 @@ export function generateAutoClipPlan(
       pickSource.length > 2
         ? pickSource.slice(0, Math.max(2, Math.ceil(pickSource.length * 0.72)))
         : pickSource;
-    const finalPickPool = cooledPool.length > 0 ? cooledPool : poolStage1;
+    const finalPickPool = cooledPool.length > 0 ? cooledPool : balancedStage1;
     const chosen = finalPickPool[Math.floor(rng() * finalPickPool.length)];
     if (
       hasMixedPool &&

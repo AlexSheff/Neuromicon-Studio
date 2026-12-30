@@ -5182,5 +5182,295 @@ test('melody-driven casting assigns videos to sustained calm phrases and photos 
   }
 });
 
+test('5 consecutive Replace regenerations keep full consistent duration without fragmentation shortening', () => {
+  const totalSec = 72;
+  const beats = Array.from({ length: 145 }, (_, i) => Number((i * 0.5).toFixed(3)));
+  const grid = { bpm: 120, beatSec: 0.5, beats, downbeatOffset: 0 };
+  const bin: MediaBinItem[] = [
+    ...Array.from({ length: 6 }, (_, i) => ({
+      id: `v-${i}`,
+      kind: 'video' as const,
+      fileName: `scene_${i}.mp4`,
+      fileSize: 3_000_000 + i * 2048,
+      url: `blob:scene-${i}`,
+      width: 1920,
+      height: 1080,
+      videoDuration: 28,
+      defaultDurationSec: 28,
+      defaultPlaybackRate: 1,
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      id: `p-${i}`,
+      kind: 'image' as const,
+      fileName: `still_${i}.jpg`,
+      fileSize: 180_000 + i * 512,
+      url: `blob:still-${i}`,
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    })),
+  ];
+
+  // Test strictSingleUse with allowVideoSliceOnce: true across 5 consecutive takes with preferAvoid feedback
+  const avoidUrls = new Set<string>();
+  const avoidRanges = new Map<string, Array<[number, number]>>();
+  const strictCovered: number[] = [];
+
+  for (let take = 1; take <= 5; take++) {
+    const plan = generateAutoClipPlan(bin, grid, [], 0, totalSec, {
+      mode: 'auto_rhythm',
+      rhythm: 'auto',
+      editorialProfile: 'story_arc',
+      shuffleOrder: true,
+      avoidAdjacentRepeat: true,
+      fillToTargetEnd: true,
+      strictSingleUse: true,
+      allowVideoSliceOnce: true,
+      hasAudio: true,
+      excludeEdgeSec: 5,
+      maxPhotoSec: 2.2,
+      preferAvoidUrls: new Set(avoidUrls),
+      preferAvoidVideoRangesByUrl: new Map(
+        Array.from(avoidRanges.entries()).map(([k, v]) => [k, v.map(([a, b]) => [a, b] as [number, number])])
+      ),
+      variationSeed: 7000 + take * 131,
+    });
+    const covered = plan.reduce((s, p) => s + p.durationSec, 0);
+    strictCovered.push(covered);
+
+    // Verify zero repeated photos and zero overlapping slices inside each take
+    const seenPhotos = new Set<string>();
+    const sliceMap = new Map<string, Array<[number, number]>>();
+    for (let i = 0; i < plan.length; i++) {
+      const p = plan[i];
+      if (i > 0) assert.notEqual(p.binItemId, plan[i - 1].binItemId);
+      const item = bin.find((b) => b.id === p.binItemId)!;
+      if (item.kind === 'image') {
+        assert.equal(seenPhotos.has(item.url), false, `Take ${take} repeated photo ${item.id}`);
+        seenPhotos.add(item.url);
+      } else {
+        const s0 = p.sourceStartSec;
+        const s1 = s0 + p.durationSec * p.playbackRate;
+        const prev = sliceMap.get(item.url) ?? [];
+        for (const [es, ee] of prev) {
+          assert.ok(Math.min(s1, ee) - Math.max(s0, es) <= 0.05, `Take ${take} overlapped slice on ${item.id}`);
+        }
+        prev.push([s0, s1]);
+        sliceMap.set(item.url, prev);
+      }
+    }
+
+    // Mimic useAutoEditing usable-span rotation reset
+    for (const u of seenPhotos) avoidUrls.add(u);
+    if (avoidUrls.size >= Math.ceil(14 * 0.65)) {
+      avoidUrls.clear();
+      for (const u of seenPhotos) avoidUrls.add(u);
+    }
+    for (const [u, list] of sliceMap.entries()) {
+      const merged = [...(avoidRanges.get(u) ?? []), ...list].sort((a, b) => a[0] - b[0]);
+      const collapsed: Array<[number, number]> = [];
+      for (const [a, b] of merged) {
+        if (collapsed.length > 0 && a <= collapsed[collapsed.length - 1][1] + 0.05) {
+          collapsed[collapsed.length - 1][1] = Math.max(collapsed[collapsed.length - 1][1], b);
+        } else {
+          collapsed.push([a, b]);
+        }
+      }
+      const cov = collapsed.reduce((s, [a, b]) => s + (b - a), 0);
+      avoidRanges.set(u, cov >= 18 * 0.65 ? list : collapsed);
+    }
+  }
+
+  for (let i = 0; i < strictCovered.length; i++) {
+    assert.ok(
+      strictCovered[i] >= totalSec - 1.5,
+      `Take ${i + 1} shortened unexpectedly: covered ${strictCovered[i].toFixed(2)}s of ${totalSec}s (all=${strictCovered.map((c) => c.toFixed(1)).join(', ')})`
+    );
+  }
+});
+
+test('non-strict fallback balances media kinds without spamming pool[0] or one small subset', () => {
+  const totalSec = 84;
+  const beats = Array.from({ length: 169 }, (_, i) => Number((i * 0.5).toFixed(3)));
+  const grid = { bpm: 120, beatSec: 0.5, beats, downbeatOffset: 0 };
+  const bin: MediaBinItem[] = [
+    ...Array.from({ length: 2 }, (_, i) => ({
+      id: `v-${i}`,
+      kind: 'video' as const,
+      fileName: `short_${i}.mp4`,
+      fileSize: 1_500_000 + i * 1024,
+      url: `blob:short-${i}`,
+      width: 1920,
+      height: 1080,
+      videoDuration: 12,
+      defaultDurationSec: 12,
+      defaultPlaybackRate: 1,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: `p-${i}`,
+      kind: 'image' as const,
+      fileName: `frame_${i}.jpg`,
+      fileSize: 120_000 + i * 256,
+      url: `blob:frame-${i}`,
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    })),
+  ];
+
+  // Chronological auto_rhythm non-strict mode
+  const chronoPlan = generateAutoClipPlan(bin, grid, [], 0, totalSec, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    shuffleOrder: false,
+    sourceOrder: 'library',
+    avoidAdjacentRepeat: true,
+    fillToTargetEnd: true,
+    strictSingleUse: false,
+    hasAudio: true,
+    maxPhotoSec: 2.4,
+    excludeEdgeSec: 0,
+  });
+  const chronoCounts = new Map<string, number>();
+  for (let i = 0; i < chronoPlan.length; i++) {
+    const p = chronoPlan[i];
+    if (i > 0) assert.notEqual(p.binItemId, chronoPlan[i - 1].binItemId);
+    chronoCounts.set(p.binItemId, (chronoCounts.get(p.binItemId) ?? 0) + 1);
+  }
+  // Ensure every photo is used before repeating pool[0] heavily
+  const unusedPhotos = bin.filter((b) => b.kind === 'image' && !chronoCounts.has(b.id));
+  assert.equal(unusedPhotos.length, 0, `Expected all 10 photos to be used in chrono fallback, unused=${unusedPhotos.length}`);
+
+  // Shuffled non-strict Pass B should keep max/min usage ratio balanced even with 2 videos + 10 photos
+  const randPlan = generateAutoClipPlan(bin, grid, [], 0, totalSec, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    shuffleOrder: true,
+    avoidAdjacentRepeat: true,
+    fillToTargetEnd: true,
+    strictSingleUse: false,
+    hasAudio: true,
+    maxPhotoSec: 2.4,
+    excludeEdgeSec: 0,
+    variationSeed: 909,
+  });
+  const randCounts = new Map<string, number>();
+  for (const p of randPlan) {
+    randCounts.set(p.binItemId, (randCounts.get(p.binItemId) ?? 0) + 1);
+    if (p.binItemId.startsWith('p-')) {
+      assert.ok(p.durationSec <= 2.45, `Photo ${p.binItemId} exceeded maxPhotoSec: ${p.durationSec}s`);
+    }
+  }
+  const vidCounts = bin.filter((b) => b.kind === 'video').map((b) => randCounts.get(b.id) ?? 0);
+  const imgCounts = bin.filter((b) => b.kind === 'image').map((b) => randCounts.get(b.id) ?? 0);
+  assert.ok(Math.min(...imgCounts) >= 1, `Expected every photo to be used in fallback, got [${imgCounts.join(',')}]`);
+  assert.ok(Math.max(...vidCounts) - Math.min(...vidCounts) <= 1, `Expected videos balanced with each other, got [${vidCounts.join(',')}]`);
+  assert.ok(Math.max(...imgCounts) - Math.min(...imgCounts) <= 2, `Expected photos balanced with each other, got [${imgCounts.join(',')}]`);
+});
+
+test('analyzeMusicalStructure and generateAutoClipPlan distinguish lyrical theme, rising-tone accelerating epic build, and peak', () => {
+  const sampleRate = 22050;
+  const totalSec = 48;
+  const beatSec = 0.5;
+  const totalSamples = Math.floor(totalSec * sampleRate);
+  const mono = new Float32Array(totalSamples);
+  const beats = Array.from({ length: Math.floor(totalSec / beatSec) }, (_, i) => Number((i * beatSec).toFixed(3)));
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    if (t < 16) {
+      // Lyrical calm theme: warm low-mid sustained chord & soft melodic sine, zero sharp percussion
+      const env = 0.18 + 0.03 * Math.sin(2 * Math.PI * 0.25 * t);
+      mono[i] = env * (0.65 * Math.sin(2 * Math.PI * 220 * t) + 0.35 * Math.sin(2 * Math.PI * 330 * t));
+    } else if (t < 32) {
+      // Rising-tone accelerating epic buildup: pitch climbs 330->1320 Hz, pulses accelerate from 2 Hz -> 8 Hz, energy grows
+      const prog = (t - 16) / 16;
+      const freq = 330 * Math.pow(4, prog);
+      const pulseHz = 2 + 6 * prog;
+      const pulsePhase = ((t - 16) * pulseHz) % 1;
+      const pulseEnv = pulsePhase < 0.25 ? 1.0 : 0.28;
+      const amp = (0.20 + 0.45 * prog) * pulseEnv;
+      mono[i] = amp * (0.6 * Math.sin(2 * Math.PI * freq * t) + 0.4 * Math.sin(2 * Math.PI * freq * 1.5 * t));
+    } else {
+      // Epic climax: soaring high lead + heavy kick/sub-bass + dense rhythmic energy
+      const beatPos = t % beatSec;
+      const kickEnv = Math.exp(-beatPos * 16);
+      const kick = Math.sin(2 * Math.PI * 62 * t) * kickEnv * 0.65;
+      const subPulse = Math.abs(Math.sin(2 * Math.PI * 4 * t)) > 0.72 ? 1.0 : 0.55;
+      const lead = (Math.sin(2 * Math.PI * 1046 * t) * 0.4 + Math.sin(2 * Math.PI * 1568 * t) * 0.25) * subPulse * 0.55;
+      mono[i] = Math.max(-0.98, Math.min(0.98, kick + lead));
+    }
+  }
+
+  const struct = analyzeMusicalStructure(beats, 0, totalSec, mono, sampleRate, 0);
+  const pitchH = struct.pitchHeight ?? [];
+  const pitchS = struct.pitchSlope ?? [];
+  const densS = struct.densitySlope ?? [];
+  assert.equal(pitchH.length, beats.length);
+
+  const avg = (arr: number[], a: number, b: number) =>
+    arr.slice(a, b).reduce((s, v) => s + v, 0) / Math.max(1, b - a);
+
+  const lyricPitch = avg(pitchH, 4, 28);
+  const peakPitch = avg(pitchH, 68, 92);
+  assert.ok(peakPitch > lyricPitch + 0.25, `Expected rising pitchHeight from lyrical (${lyricPitch.toFixed(2)}) to epic peak (${peakPitch.toFixed(2)})`);
+
+  const buildPitchSlope = avg(pitchS, 34, 62);
+  const buildDensSlope = avg(densS, 34, 62);
+  assert.ok(buildPitchSlope > 0.05, `Expected positive pitchSlope in rising buildup, got ${buildPitchSlope.toFixed(3)}`);
+  assert.ok(buildDensSlope > 0.05, `Expected positive densitySlope in accelerating buildup, got ${buildDensSlope.toFixed(3)}`);
+
+  const buildSections = struct.beatSections.slice(32, 64);
+  assert.ok(
+    buildSections.some((s) => s === 'buildup'),
+    `Expected buildup section during rising-tone accelerating theme, got [${Array.from(new Set(buildSections)).join(', ')}]`
+  );
+
+  const bin: MediaBinItem[] = Array.from({ length: 16 }, (_, i) => ({
+    id: `vid-${i}`,
+    kind: 'video',
+    fileName: `shot_${i}.mp4`,
+    fileSize: 2_500_000 + i * 1024,
+    url: `blob:shot-${i}`,
+    width: 1920,
+    height: 1080,
+    videoDuration: 24,
+    defaultDurationSec: 24,
+    defaultPlaybackRate: 1,
+  }));
+  const plan = generateAutoClipPlan(bin, { bpm: 120, beatSec, beats, downbeatOffset: 0 }, [], 0, totalSec, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    editorialProfile: 'crescendo',
+    minClipSec: 1.0,
+    maxClipSec: 12.0,
+    fillToTargetEnd: true,
+    strictSingleUse: false,
+    hasAudio: true,
+    monoData: mono,
+    sampleRate,
+    excludeEdgeSec: 2,
+    variationSeed: 123,
+  });
+
+  const avgDur = (a: number, b: number) => {
+    const seg = plan.filter((p) => p.startSec >= a && p.startSec < b);
+    return seg.length > 0 ? seg.reduce((s, p) => s + p.durationSec, 0) / seg.length : 0;
+  };
+  const lyricAvg = avgDur(0, 16);
+  const buildAvg = avgDur(16, 32);
+  const peakAvg = avgDur(32, 48);
+
+  assert.ok(
+    lyricAvg > peakAvg * 1.45,
+    `Expected lyrical theme cuts (${lyricAvg.toFixed(2)}s) to be dramatically longer than epic climax (${peakAvg.toFixed(2)}s)`
+  );
+  assert.ok(
+    lyricAvg > buildAvg,
+    `Expected lyrical theme cuts (${lyricAvg.toFixed(2)}s) to be longer than rising accelerating build (${buildAvg.toFixed(2)}s)`
+  );
+});
+
+
 
 

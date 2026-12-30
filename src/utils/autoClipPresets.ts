@@ -76,6 +76,11 @@ export interface TrackStructureAnalysis {
   shortRmsEnvelope?: number[];
   shortRmsStepSec?: number;
   smoothedEnergyCurve?: number[];
+  pitchHeight?: number[];
+  pitchSlope?: number[];
+  eventDensity?: number[];
+  densitySlope?: number[];
+  intensityCurve?: number[];
 }
 
 export interface AudioAnalysisMap extends TrackStructureAnalysis {
@@ -165,8 +170,8 @@ export const AUTO_CLIP_PRESETS: AutoClipPresetDef[] = [
       rhythm: 'auto',
       transitionStyle: 'musical',
       motionLevel: 'gentle',
-      minClipSec: 1.4,
-      maxClipSec: 9.0,
+      minClipSec: 1.2,
+      maxClipSec: 11.0,
       maxPhotoSec: 2.2,
       mediaPriority: 'auto',
       avoidAdjacentRepeat: true,
@@ -199,8 +204,8 @@ export const AUTO_CLIP_PRESETS: AutoClipPresetDef[] = [
       rhythm: 'auto',
       transitionStyle: 'punchy',
       motionLevel: 'dynamic',
-      minClipSec: 0.9,
-      maxClipSec: 7.5,
+      minClipSec: 0.75,
+      maxClipSec: 8.5,
       maxPhotoSec: 1.5,
       mediaPriority: 'auto',
       avoidAdjacentRepeat: true,
@@ -216,8 +221,8 @@ export const AUTO_CLIP_PRESETS: AutoClipPresetDef[] = [
       rhythm: 'auto',
       transitionStyle: 'punchy',
       motionLevel: 'dynamic',
-      minClipSec: 1.2,
-      maxClipSec: 10.0,
+      minClipSec: 1.0,
+      maxClipSec: 12.0,
       maxPhotoSec: 1.8,
       mediaPriority: 'video_first',
       avoidAdjacentRepeat: true,
@@ -233,8 +238,8 @@ export const AUTO_CLIP_PRESETS: AutoClipPresetDef[] = [
       rhythm: 'auto',
       transitionStyle: 'musical',
       motionLevel: 'gentle',
-      minClipSec: 1.2,
-      maxClipSec: 12.0,
+      minClipSec: 1.0,
+      maxClipSec: 14.0,
       maxPhotoSec: 2.0,
       mediaPriority: 'auto',
       avoidAdjacentRepeat: true,
@@ -372,9 +377,9 @@ export const DEFAULT_AUTO_CLIP_CONFIG: AutoClipGenerateConfig = {
   transitionStyle: 'musical',
   motionLevel: 'gentle',
   targetMode: 'replace',
-  minClipSec: 1.4,
-  maxClipSec: 9.0,
-  maxPhotoSec: 2.4,
+  minClipSec: 1.2,
+  maxClipSec: 11.0,
+  maxPhotoSec: 2.2,
   targetDurationSec: null,
   avoidAdjacentRepeat: true,
   shuffleOrder: true,

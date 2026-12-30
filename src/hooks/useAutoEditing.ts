@@ -20,6 +20,8 @@ import {
   planSectionRegeneration,
   type TrackBeatGrid,
 } from '../utils/audioAnalyzer';
+import { mergeRangeIntervals } from '../utils/autoClipPool';
+import { resolveSafeVideoSourceRange } from '../utils/timelineGeometry';
 import { DEFAULT_CLIP_TRANSFORM } from '../utils/presets';
 
 export interface TimelineZoomSignal {
@@ -361,24 +363,17 @@ export function useAutoEditing({
         autoReplaceHistoryRef.current.clear();
         autoReplaceSlicesRef.current.clear();
         // Track used footage across consecutive Replace generations so clicks stay fresh,
-        // resetting cycled history smoothly once >= 88% of unique photos/ranges have rotated.
+        // resetting cycled history cleanly to the latest take once most usable photos/ranges
+        // have rotated (prevents multi-take fragmentation against raw duration thresholds).
         const uniqueBinImgUrls = new Set(
           binList.filter((b) => b.kind === 'image' && b.url).map((b) => b.url)
         );
-        const currentAvoidCount = Array.from(priorGenAvoidUrlsRef.current).filter((u) =>
-          uniqueBinImgUrls.has(u)
-        ).length;
-        if (
-          uniqueBinImgUrls.size > 0 &&
-          currentAvoidCount >= Math.ceil(uniqueBinImgUrls.size * 0.88)
-        ) {
-          priorGenAvoidUrlsRef.current.clear();
-        }
+        const newlyPlacedImgUrls = new Set<string>();
         const newlyPlacedVideoRanges = new Map<string, Array<[number, number]>>();
         for (const c of builtClips) {
           if (!c.url) continue;
           if (c.kind === 'image') {
-            priorGenAvoidUrlsRef.current.add(c.url);
+            newlyPlacedImgUrls.add(c.url);
           } else if (c.kind === 'video') {
             const srcStart = Math.max(0, c.sourceStartSec || 0);
             const srcEnd =
@@ -387,35 +382,70 @@ export function useAutoEditing({
               Number(srcStart.toFixed(2)),
               Number(srcEnd.toFixed(2)),
             ];
-            const prevList = priorGenAvoidRangesRef.current.get(c.url) || [];
-            prevList.push(range);
-            priorGenAvoidRangesRef.current.set(c.url, prevList);
             const newList = newlyPlacedVideoRanges.get(c.url) || [];
             newList.push(range);
             newlyPlacedVideoRanges.set(c.url, newList);
           }
         }
-        const binDurByUrl = new Map<string, number>();
+        const currentAvoidImgCount = Array.from(priorGenAvoidUrlsRef.current).filter((u) =>
+          uniqueBinImgUrls.has(u)
+        ).length;
+        const freshImgsLeft = uniqueBinImgUrls.size - currentAvoidImgCount;
+        const imgResetThreshold = Math.max(2, Math.ceil(uniqueBinImgUrls.size * 0.25));
+        if (
+          uniqueBinImgUrls.size > 0 &&
+          (currentAvoidImgCount >= Math.ceil(uniqueBinImgUrls.size * 0.65) ||
+            freshImgsLeft < imgResetThreshold)
+        ) {
+          priorGenAvoidUrlsRef.current.clear();
+          for (const u of newlyPlacedImgUrls) priorGenAvoidUrlsRef.current.add(u);
+        } else {
+          for (const u of newlyPlacedImgUrls) priorGenAvoidUrlsRef.current.add(u);
+        }
+
+        const cfgEdge = effectiveSyncCfg.excludeEdgeSec ?? 5;
+        const binUsableSpanByUrl = new Map<string, number>();
         for (const b of binList) {
-          if (b.kind === 'video' && b.url && b.videoDuration) {
-            binDurByUrl.set(b.url, b.videoDuration);
+          if (b.kind === 'video' && b.url) {
+            const rawDur = Math.max(0.5, b.videoDuration ?? b.defaultDurationSec ?? 10);
+            const effEdge =
+              cfgEdge <= 0 || b.defaultSourceStartSec !== undefined || b.defaultSourceEndSec !== undefined
+                ? cfgEdge
+                : rawDur < cfgEdge * 2 + 4
+                  ? 0
+                  : rawDur >= 28
+                    ? cfgEdge
+                    : rawDur >= 18
+                      ? Math.min(cfgEdge, Number((rawDur * 0.14).toFixed(2)))
+                      : Math.min(cfgEdge, Number((rawDur * 0.085).toFixed(2)));
+            const safe = resolveSafeVideoSourceRange(b, effEdge);
+            binUsableSpanByUrl.set(b.url, Math.max(0.5, safe.usableSpanSec));
           }
         }
+        for (const [u, newList] of newlyPlacedVideoRanges.entries()) {
+          const prevList = priorGenAvoidRangesRef.current.get(u) || [];
+          priorGenAvoidRangesRef.current.set(u, mergeRangeIntervals([...prevList, ...newList]));
+        }
+        const minHealthyRemain = Math.max(2.0, effectiveSyncCfg.minClipSec * 1.4);
         for (const [u, ranges] of Array.from(priorGenAvoidRangesRef.current.entries())) {
           if (!validBinUrls.has(u)) {
             priorGenAvoidRangesRef.current.delete(u);
             continue;
           }
-          const vDur = binDurByUrl.get(u) || 0;
-          if (vDur > 0) {
-            const covered = ranges.reduce((s, [a, b]) => s + Math.max(0, b - a), 0);
-            if (covered >= vDur * 0.85) {
+          const usableSpan = binUsableSpanByUrl.get(u) || 0;
+          if (usableSpan > 0) {
+            const merged = mergeRangeIntervals(ranges);
+            const covered = merged.reduce((s, [a, b]) => s + Math.max(0, b - a), 0);
+            const remainingUsable = Math.max(0, usableSpan - covered);
+            if (covered >= usableSpan * 0.65 || remainingUsable < minHealthyRemain) {
               const latest = newlyPlacedVideoRanges.get(u);
               if (latest && latest.length > 0) {
-                priorGenAvoidRangesRef.current.set(u, latest);
+                priorGenAvoidRangesRef.current.set(u, mergeRangeIntervals(latest));
               } else {
                 priorGenAvoidRangesRef.current.delete(u);
               }
+            } else {
+              priorGenAvoidRangesRef.current.set(u, merged);
             }
           }
         }

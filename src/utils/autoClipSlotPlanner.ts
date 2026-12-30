@@ -20,6 +20,10 @@ export interface MusicalSlot {
   melodyPeak?: number;
   vocalLevel?: number;
   onsetPeak?: number;
+  intensity?: number;
+  pitchHeight?: number;
+  isRising?: boolean;
+  densityAccel?: number;
 }
 
 export interface PlanMusicalSlotsParams {
@@ -77,7 +81,10 @@ export interface PlanMusicalSlotsResult {
   computeSlotAudioFeatures: (
     startIdx: number,
     endIdx: number
-  ) => Pick<MusicalSlot, 'melodyPeak' | 'vocalLevel' | 'onsetPeak'>;
+  ) => Pick<
+    MusicalSlot,
+    'melodyPeak' | 'vocalLevel' | 'onsetPeak' | 'intensity' | 'pitchHeight' | 'isRising' | 'densityAccel'
+  >;
   maxSlots: number;
 }
 
@@ -225,6 +232,11 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     vocalMelodyFlux = melodicNovelty,
     vocalPresence = new Array(beatTimes.length).fill(0.35),
     structuralNovelty = new Array(beatTimes.length).fill(0),
+    pitchHeight = new Array(beatTimes.length).fill(0.5),
+    pitchSlope = new Array(beatTimes.length).fill(0),
+    eventDensity = new Array(beatTimes.length).fill(0.5),
+    densitySlope = new Array(beatTimes.length).fill(0),
+    intensityCurve = phraseEnergy,
   } = structure;
   const dropImpactSet = new Set(dropImpactBeats);
   const beatlessCueSet = new Set(beatlessMelodicCues);
@@ -271,7 +283,10 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
   const computeSlotAudioFeatures = (
     startIdx: number,
     endIdx: number
-  ): Pick<MusicalSlot, 'melodyPeak' | 'vocalLevel' | 'onsetPeak'> => {
+  ): Pick<
+    MusicalSlot,
+    'melodyPeak' | 'vocalLevel' | 'onsetPeak' | 'intensity' | 'pitchHeight' | 'isRising' | 'densityAccel'
+  > => {
     if (isGridOnlySync || !hasRealAudioSignals || beatTimes.length === 0) {
       return {};
     }
@@ -280,19 +295,34 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     let melodyPeak = melodyScoreAt(s, 0.35);
     let onsetPeak = Math.max(beatStrength[s] ?? 0, onsetAccent[s] ?? 0);
     let vocalSum = 0;
-    let vocalCount = 0;
+    let intenSum = 0;
+    let pitchSum = 0;
+    let pSlopeSum = 0;
+    let dSlopeSum = 0;
+    let countN = 0;
     for (let b = s; b < eExclusive; b++) {
       const m = melodyScoreAt(b, 0.35);
       if (m > melodyPeak) melodyPeak = m;
       const o = Math.max(beatStrength[b] ?? 0, onsetAccent[b] ?? 0);
       if (b <= s + 1 && o > onsetPeak) onsetPeak = o;
       vocalSum += vocalPresence[b] ?? 0.35;
-      vocalCount++;
+      intenSum += intensityCurve[b] ?? phraseEnergy[b] ?? 0.5;
+      pitchSum += pitchHeight[b] ?? 0.5;
+      pSlopeSum += pitchSlope[b] ?? 0;
+      dSlopeSum += densitySlope[b] ?? 0;
+      countN++;
     }
+    const inv = countN > 0 ? 1 / countN : 1;
+    const avgPSlope = pSlopeSum * inv;
+    const avgDSlope = dSlopeSum * inv;
     return {
       melodyPeak: Number(Math.max(0, Math.min(1, melodyPeak)).toFixed(3)),
       onsetPeak: Number(Math.max(0, Math.min(1, onsetPeak)).toFixed(3)),
-      vocalLevel: Number(Math.max(0, Math.min(1, vocalCount > 0 ? vocalSum / vocalCount : 0.35)).toFixed(3)),
+      vocalLevel: Number(Math.max(0, Math.min(1, vocalSum * inv)).toFixed(3)),
+      intensity: Number(Math.max(0, Math.min(1, intenSum * inv)).toFixed(3)),
+      pitchHeight: Number(Math.max(0, Math.min(1, pitchSum * inv)).toFixed(3)),
+      isRising: avgPSlope >= 0.06 || avgDSlope >= 0.09,
+      densityAccel: Number(Math.max(-1, Math.min(1, avgDSlope)).toFixed(3)),
     };
   };
 
@@ -358,8 +388,35 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       }
       if (nextDropDelta > 0 && (nextBoundaryDelta > 0 || isGridOnlySync) && (nextMelodyDelta > 0 || isGridOnlySync)) break;
     }
+    const curPitch = pitchHeight[bIdx] ?? 0.5;
+    const curPitchSlope = pitchSlope[bIdx] ?? 0;
+    const curDensity = eventDensity[bIdx] ?? 0.5;
+    const curDensitySlope = densitySlope[bIdx] ?? 0;
+    const curIntensity = intensityCurve[bIdx] ?? rawEnergy;
+    const isAcceleratingRise =
+      hasRealAudioSignals &&
+      !isGridOnlySync &&
+      section !== 'drop' &&
+      section !== 'outro' &&
+      (section === 'buildup' ||
+        (curPitchSlope >= 0.08 && curDensitySlope >= 0.08) ||
+        (curDensitySlope >= 0.15 && rawEnergy >= 0.44));
+    const isLyricalTheme =
+      hasRealAudioSignals &&
+      !isGridOnlySync &&
+      !isAcceleratingRise &&
+      (section === 'beatless' ||
+        section === 'intro' ||
+        section === 'outro' ||
+        (section === 'verse' &&
+          curIntensity < 0.47 &&
+          curDensity < 0.48 &&
+          curPitchSlope < 0.08 &&
+          curDensitySlope < 0.08));
     const isBuildupBeforeDrop =
-      section === 'buildup' || (nextDropDelta > 0 && nextDropDelta <= 8 && section !== 'drop');
+      section === 'buildup' ||
+      isAcceleratingRise ||
+      (nextDropDelta > 0 && nextDropDelta <= 8 && section !== 'drop');
 
     const uniqueImageKeysCount = new Set(poolImages.map((img) => img.contentKey)).size;
     const richPhotoBin = hasMixedPool && mediaPriority !== 'video_first' && uniqueImageKeysCount > 3;
@@ -392,6 +449,7 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       hasRealAudioSignals &&
       (section === 'beatless' ||
         section === 'outro' ||
+        isLyricalTheme ||
         (section === 'intro' && rawEnergy < 0.36) ||
         (uniqueVideoContentKeysCount >= 3 &&
           uniqueImageKeysCount > 4 &&
@@ -513,15 +571,33 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
         editorialProfile === 'cinema_flow' ||
         editorialProfile === 'trailer';
       preferredOrder = scaleSteps(slowCalm ? [16, 12, 8, 20] : [8, 12, 6, 4]);
-    } else if (isBuildupBeforeDrop && section === 'buildup') {
-      // Crescendo / buildup: progressive staircase acceleration heading into drop
+    } else if (isBuildupBeforeDrop && (section === 'buildup' || isAcceleratingRise)) {
+      // Progressive staircase acceleration heading into epic peak (8 -> 6 -> 4 -> 2 -> 1 beat)
+      const riseDrive = Math.max(
+        0,
+        Math.min(
+          1,
+          curIntensity * 0.45 +
+            Math.max(0, curPitchSlope) * 1.15 +
+            Math.max(0, curDensitySlope) * 1.25 +
+            (nextDropDelta > 0 && nextDropDelta <= 12 ? (12 - nextDropDelta) / 24 : 0)
+        )
+      );
       if (nextDropDelta > 0 && nextDropDelta <= halfBarBeats) {
         preferredOrder = [nextDropDelta, halfBarBeats, beatSubdiv];
       } else if (nextDropDelta > halfBarBeats && nextDropDelta <= barBeats) {
         preferredOrder =
-          editorialProfile === 'trailer'
+          editorialProfile === 'trailer' || riseDrive >= 0.72
             ? [halfBarBeats, beatSubdiv, nextDropDelta]
             : [halfBarBeats, nextDropDelta, barBeats];
+      } else if (hasRealAudioSignals && !isGridOnlySync) {
+        preferredOrder = scaleSteps(
+          riseDrive >= 0.72
+            ? [2, 1, 4]
+            : riseDrive >= 0.46
+              ? [4, 2, 6]
+              : [8, 6, 4]
+        );
       } else {
         preferredOrder = scaleSteps(
           editorialProfile === 'trailer'
@@ -532,9 +608,9 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
         );
       }
     } else if (isShortSpan) {
-      if (section === 'intro' || section === 'outro' || section === 'beatless' || rawEnergy < 0.38) {
+      if (section === 'intro' || section === 'outro' || section === 'beatless' || isLyricalTheme || rawEnergy < 0.38) {
         preferredOrder = scaleSteps([8, 6, 4]);
-      } else if (section === 'drop' || rawEnergy >= 0.66) {
+      } else if (section === 'drop' || rawEnergy >= 0.66 || curIntensity >= 0.70) {
         preferredOrder = scaleSteps(allowShortPhotoPunch ? [2, 4, 6] : [2, 4, 6]);
       } else {
         preferredOrder = scaleSteps(allowShortPhotoPunch ? [2, 4, 6] : [4, 6, 8]);
@@ -547,9 +623,13 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
         editorialProfile === 'trailer';
       if (allowShortPhotoPunch) {
         preferredOrder = scaleSteps(
-          rawEnergy >= 0.68 && musicalBeatSec >= 0.45 && section === 'drop'
+          (rawEnergy >= 0.68 || curIntensity >= 0.72) && musicalBeatSec >= 0.45 && section === 'drop'
             ? [2, 4, 6]
             : [2, 4, 6, 8]
+        );
+      } else if (isLyricalTheme && section === 'verse') {
+        preferredOrder = scaleSteps(
+          isSlowEditorial ? [16, 12, 20, 8] : [12, 16, 8, 6]
         );
       } else if (section === 'intro') {
         preferredOrder = scaleSteps(
@@ -586,8 +666,9 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
               : [8, 6, 12, 4]
         );
       } else if (section === 'drop') {
+        const isHighPeak = curIntensity >= 0.72 || curPitch >= 0.70 || curDensity >= 0.68;
         preferredOrder = scaleSteps(
-          editorialProfile === 'edm_drop'
+          editorialProfile === 'edm_drop' || isHighPeak
             ? [2, 4, 6]
             : editorialProfile === 'trailer'
               ? [4, 2, 6, 8]
@@ -598,12 +679,16 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
       } else if (editorialProfile === 'crescendo') {
         const trackProg = (beatTimes[bIdx] - startOffsetSec) / Math.max(1, totalSpanSec);
         preferredOrder = scaleSteps(
-          trackProg < 0.35 ? [12, 16, 8] : trackProg < 0.68 ? [8, 6, 12, 4] : [4, 6, 2, 8]
+          curIntensity >= 0.68 || trackProg >= 0.68
+            ? [2, 4, 6]
+            : curIntensity >= 0.48 || trackProg >= 0.35
+              ? [6, 8, 4, 12]
+              : [12, 16, 8]
         );
       } else if (editorialProfile === 'trailer') {
-        preferredOrder = scaleSteps(rawEnergy >= 0.55 ? [4, 6, 2, 8] : [12, 8, 16, 6]);
+        preferredOrder = scaleSteps(rawEnergy >= 0.55 || curIntensity >= 0.58 ? [4, 2, 6] : [12, 8, 16, 6]);
       } else if (editorialProfile === 'edm_drop') {
-        preferredOrder = scaleSteps(rawEnergy >= 0.52 ? [4, 2, 6, 8] : [6, 4, 8, 2]);
+        preferredOrder = scaleSteps(rawEnergy >= 0.52 || curIntensity >= 0.56 ? [4, 2, 6, 8] : [6, 4, 8, 2]);
       } else if (rawEnergy < 0.36) {
         preferredOrder = scaleSteps(
           isSlowEditorial
@@ -636,18 +721,27 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
               ? musicalBeatSec
               : musicalBeatSec * 2
         )
-      : minClipBound;
+      : isAcceleratingRise && rhythm === 'auto'
+        ? Math.min(minClipBound, Math.max(0.65, musicalBeatSec * 1.5))
+        : minClipBound;
     const minSteps = Math.max(1, Math.ceil(effectiveMinBound / beatSec - 0.05));
     const maxSteps = Math.max(minSteps, Math.floor(maxClipBound / beatSec + 0.05));
-    // Section-aware upper phrase cap in `auto` rhythm so random jitter never selects sluggish 10-12s holds in active sections
+    // Strong lyrical-to-epic phrase contrast in `auto` rhythm:
+    // calm/lyrical themes breathe up to ~9.5s while high-intensity/accelerating climaxes tighten to ~3.6–4.4s.
     const naturalCapSec =
       rhythm === 'smooth' || editorialProfile === 'dream' || editorialProfile === 'cinema_flow' || section === 'beatless'
         ? maxClipBound
-        : section === 'intro' || section === 'outro' || (!isGridOnlySync && rawEnergy < 0.36)
-          ? Math.min(maxClipBound, 7.2)
-          : section === 'drop' || rawEnergy >= 0.72
-            ? Math.min(maxClipBound, 4.6)
-            : Math.min(maxClipBound, 6.2);
+        : isLyricalTheme
+          ? Math.min(maxClipBound, 9.5)
+          : section === 'intro' || section === 'outro' || (!isGridOnlySync && rawEnergy < 0.36)
+            ? Math.min(maxClipBound, 8.2)
+            : isAcceleratingRise
+              ? Math.min(maxClipBound, Math.max(2.2, 5.2 - Math.max(0, curIntensity - 0.35) * 4.0))
+              : section === 'drop' && (curIntensity >= 0.72 || curPitch >= 0.70 || curDensity >= 0.68)
+                ? Math.min(maxClipBound, 3.6)
+                : section === 'drop' || rawEnergy >= 0.72
+                  ? Math.min(maxClipBound, 4.4)
+                  : Math.min(maxClipBound, 6.2);
     const naturalMaxSteps = Math.max(minSteps, Math.min(maxSteps, Math.floor(naturalCapSec / beatSec + 0.15)));
     const clampedPreferred = Array.from(
       new Set(preferredOrder.map((s) => Math.max(minSteps, Math.min(maxSteps, s))))

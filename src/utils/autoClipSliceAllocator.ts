@@ -274,17 +274,33 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
       const transHeadroom =
         transitionStyle === 'cuts_only' ? 0 : Math.min(0.4, dur * 0.14) * entry.rate;
       const priorSoft = softExcludedRangesByKey.get(entry.contentKey);
+      const wasteFloor = strictSingleUse
+        ? Math.max(1.4, minClipBound * 0.75)
+        : Math.max(1.0, minSliceKeep + slicePad);
+      const minCleanKeep = Math.max(minSliceKeep, mediaNeed - 0.01);
       const unseenByPrior =
-        priorSoft && priorSoft.length > 0
-          ? subtractUsedIntervals(ranges[0] ? [entry.initStart, entry.initEnd] : [0, 0], [
+        priorSoft && priorSoft.length > 0 && ranges.length > 0
+          ? subtractUsedIntervals([entry.initStart, entry.initEnd], [
               ...(usedSlicesByKey.get(entry.contentKey) ?? []).map(
                 ([us, ue]): [number, number] => [Math.max(canonicalSpan[0], us - slicePad), ue + slicePad]
               ),
               ...(excludedRangesByKey.get(entry.contentKey) ?? []),
               ...priorSoft,
-            ], minSliceKeep).filter(([rs, re]) => re - rs >= mediaNeed - 0.01)
+            ], minSliceKeep).filter(([rs, re]) => re - rs >= minCleanKeep)
           : [];
-      const activeRanges = unseenByPrior.length > 0 ? unseenByPrior : ranges;
+      const cleanUnseenByPrior = unseenByPrior.filter(([rs, re]) => {
+        const spanLen = re - rs;
+        const slack = spanLen - mediaNeed;
+        return slack <= 0.18 || slack >= wasteFloor || spanLen >= mediaNeed + transHeadroom;
+      });
+      // Avoid carving a healthy contiguous free range into tiny leftover scraps solely to dodge a prior take
+      const maxFreeRangeLen = ranges.reduce((m, [rs, re]) => Math.max(m, re - rs), 0);
+      const bestUnseenLen = cleanUnseenByPrior.reduce((m, [rs, re]) => Math.max(m, re - rs), 0);
+      const useUnseen =
+        cleanUnseenByPrior.length > 0 &&
+        (bestUnseenLen >= Math.min(maxFreeRangeLen * 0.45, mediaNeed + wasteFloor) ||
+          bestUnseenLen >= mediaNeed + transHeadroom);
+      const activeRanges = useUnseen ? cleanUnseenByPrior : ranges;
       const fittingWithHeadroom: Array<[number, number]> =
         transHeadroom > 0
           ? activeRanges.filter(([rs, re]) => re - rs >= mediaNeed + transHeadroom)
@@ -299,9 +315,6 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
       const slack = Math.max(0, re - rs - clampedNeed);
       const safeTailMargin = slack > transHeadroom + 0.1 ? Math.min(transHeadroom, slack * 0.5) : 0;
       const prior = usedSlicesByKey.get(entry.contentKey) ?? [];
-      const wasteFloor = strictSingleUse
-        ? Math.max(1.4, minClipBound * 0.75)
-        : Math.max(1.0, minSliceKeep + slicePad);
 
       if (slack <= 0.18) {
         srcStart = Number(rs.toFixed(2));
@@ -666,19 +679,30 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
       trType = 'cut';
     }
 
+    const slotIntensity = slot.intensity ?? slot.energy;
+    const isCalmLyricalSlot = isCalmSection || (slotIntensity < 0.42 && !slot.isRising);
+    if (transitionStyle === 'musical' && isCalmLyricalSlot && !isImage && (mode === 'auto_rhythm' || rhythm === 'auto') && slot.dur >= 2.2) {
+      trType = 'crossfade';
+    } else if (transitionStyle === 'musical' && slot.isRising && slot.cutImpact >= 0.52 && slot.dur >= 1.5 && !isImage && (mode === 'auto_rhythm' || rhythm === 'auto')) {
+      trType = slotIdx % 2 === 0 ? 'cut' : 'zoom_cross';
+    }
+
     const isCalmVocalVerse =
       slot.section === 'verse' &&
       (vocalPresence[slot.beatStartIdx] ?? 0) >= 0.68 &&
-      slot.cutImpact < 0.56;
+      slot.cutImpact < 0.56 &&
+      !slot.isRising;
     const isSlowDissolve =
       transitionStyle === 'dissolve' ||
       rhythm === 'smooth' ||
       isCalmSection ||
-      ((mode === 'auto_rhythm' || rhythm === 'auto') && (slot.energy < 0.36 || isCalmVocalVerse));
+      ((mode === 'auto_rhythm' || rhythm === 'auto') &&
+        ((slot.energy < 0.36 && !slot.isRising) || isCalmLyricalSlot || isCalmVocalVerse));
     const allowLongDissolve =
       transitionStyle === 'dissolve' ||
       rhythm === 'smooth' ||
       isCalmSection ||
+      isCalmLyricalSlot ||
       isCalmVocalVerse ||
       editorialProfile === 'dream' ||
       editorialProfile === 'acoustic';
@@ -709,8 +733,16 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
                 );
 
     // Editorial alternating camera choreography: push-in, lateral pan drift, tilt, or pull-out,
-    // scaled smoothly by `cutImpact`. Short punch photos (<1.85s or short beat slots) stay strictly static (1.0 -> 1.0, pan=0).
+    // scaled smoothly by `cutImpact`, lyrical calm vs rising-tone acceleration, and epic climax.
+    // Short punch photos (<1.85s or short beat slots) stay strictly static (1.0 -> 1.0, pan=0).
     const isShortPunchPhoto = isImage && (isShortSlot || slot.dur < 1.85);
+    const dynamicsGain = isCalmLyricalSlot
+      ? 0.72
+      : slot.isRising
+        ? 1.24
+        : slotIntensity >= 0.72 || slot.section === 'drop'
+          ? 1.18
+          : 1.0;
     let scaleStart = 1.0;
     let scaleEnd = 1.0;
     let panStartX = 0;
@@ -721,9 +753,9 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
     if (motionLevel !== 'off' && !isShortPunchPhoto) {
       const camPattern = slotIdx % 4;
       if (motionLevel === 'gentle') {
-        const pushAmt = Math.max(0.026, Math.min(0.039, 0.022 + slot.cutImpact * 0.017));
+        const pushAmt = Math.max(0.02, Math.min(0.052, (0.022 + slot.cutImpact * 0.017) * dynamicsGain));
         scaleStart = 1.0;
-        if (camPattern === 0) {
+        if (camPattern === 0 || slot.isRising) {
           scaleEnd = Number((1 + pushAmt).toFixed(3));
         } else if (camPattern === 1) {
           scaleEnd = Number((1 + pushAmt * 0.92).toFixed(3));
@@ -739,9 +771,9 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
           panEndX = -0.011;
         }
       } else {
-        // Dynamic editorial motion: bold push-ins, lateral sweeps, and pull-out reveals scaled by cutImpact
-        const dynPush = Math.max(0.04, Math.min(0.072, 0.036 + slot.cutImpact * 0.036));
-        if (camPattern === 0) {
+        // Dynamic editorial motion: bold push-ins, lateral sweeps, and pull-out reveals scaled by cutImpact & dynamics
+        const dynPush = Math.max(0.032, Math.min(0.095, (0.036 + slot.cutImpact * 0.036) * dynamicsGain));
+        if (camPattern === 0 || slot.isRising) {
           scaleStart = 1.0;
           scaleEnd = Number((1 + dynPush).toFixed(3));
         } else if (camPattern === 1) {
@@ -764,7 +796,11 @@ export function createAutoClipSliceAllocator(params: CreateSliceAllocatorParams)
     }
 
     const easing: KeyframeEasing =
-      slot.section === 'drop' || slot.cutImpact >= 0.62 ? 'ease_out' : 'ease_in_out';
+      slot.section === 'drop' || slot.cutImpact >= 0.62
+        ? 'ease_out'
+        : slot.isRising
+          ? 'ease_in_out'
+          : 'ease_in_out';
 
     return {
       binItemId: asset.binItem.id,
