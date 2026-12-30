@@ -293,7 +293,7 @@ export function MediaInputPanel({
     setAutoClipCfg((prev) => ({
       ...prev,
       ...found.config,
-      sourceOrder: found.config.sourceOrder ?? 'library',
+      sourceOrder: found.config.sourceOrder ?? prev.sourceOrder ?? 'library',
       targetMode: isTimelineFullMusic && prev.targetMode === 'append' ? 'replace' : prev.targetMode,
       presetId,
     }));

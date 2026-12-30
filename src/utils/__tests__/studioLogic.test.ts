@@ -4869,7 +4869,7 @@ test('computeBeatMusicalAccents and analyzeMusicalStructure track lead melody le
 test('generateAutoClipPlan honors explicit sourceOrder date_asc/date_desc and story_order defaults to date_asc', () => {
   const storyPreset = AUTO_CLIP_PRESETS.find((p) => p.id === 'story_order');
   assert.ok(storyPreset);
-  assert.equal(storyPreset.config.mode, 'sequential');
+  assert.equal(storyPreset.config.mode, 'auto_rhythm');
   assert.equal(storyPreset.config.shuffleOrder, false);
   assert.equal(storyPreset.config.sourceOrder, 'date_asc');
 
@@ -4948,6 +4948,238 @@ test('generateAutoClipPlan honors explicit sourceOrder date_asc/date_desc and st
     descPlan.map((p) => p.binItemId),
     ['item-new', 'item-mid', 'item-old', 'item-unknown']
   );
+});
+
+test('chronological auto_rhythm keeps photos short, preserves per-stream date order, and casts videos to longer phrases', () => {
+  const mkImg = (id: string, day: number): MediaBinItem => ({
+    id,
+    kind: 'image',
+    fileName: `${id}.jpg`,
+    url: `blob:${id}`,
+    width: 1920,
+    height: 1080,
+    defaultDurationSec: 4,
+    createdAtMs: Date.UTC(2025, 6, day, 12, 0, 0),
+  });
+  const mkVid = (id: string, day: number, dur: number): MediaBinItem => ({
+    id,
+    kind: 'video',
+    fileName: `${id}.mp4`,
+    url: `blob:${id}`,
+    width: 1920,
+    height: 1080,
+    videoDuration: dur,
+    defaultDurationSec: dur,
+    createdAtMs: Date.UTC(2025, 6, day, 12, 0, 0),
+  });
+
+  // Intentionally scrambled library order
+  const binItems: MediaBinItem[] = [
+    mkImg('p3', 15),
+    mkVid('v2', 12, 24),
+    mkImg('p1', 2),
+    mkVid('v3', 20, 24),
+    mkImg('p4', 22),
+    mkImg('p2', 8),
+    mkVid('v1', 1, 24),
+    mkImg('p5', 25),
+    mkImg('p6', 28),
+  ];
+
+  // 120 BPM (0.5s beat), 40s track: calm low-energy first half, loud punchy drop second half
+  const sampleRate = 8000;
+  const durationSec = 40;
+  const mono = new Float32Array(sampleRate * durationSec);
+  for (let i = 0; i < mono.length; i++) {
+    const t = i / sampleRate;
+    if (t < 20) {
+      // Calm sustained warm chord / vocal-like sine
+      mono[i] =
+        0.16 * Math.sin(2 * Math.PI * 330 * t) +
+        0.12 * Math.sin(2 * Math.PI * 440 * t) +
+        0.06 * Math.sin(2 * Math.PI * 660 * t);
+    } else {
+      // Energetic drop with crisp beat attacks every 0.5s
+      const beatPhase = t % 0.5;
+      const env = Math.exp(-beatPhase * 12);
+      const kick = Math.sin(2 * Math.PI * 75 * beatPhase) * env;
+      const leadFreq = Math.floor(t / 2) % 2 === 0 ? 523.25 : 659.25;
+      mono[i] = 0.55 * kick + 0.25 * Math.sin(2 * Math.PI * leadFreq * t);
+    }
+  }
+  const beatGrid = {
+    bpm: 120,
+    exactBpm: 120,
+    beatSec: 0.5,
+    beats: Array.from({ length: durationSec * 2 + 1 }, (_, i) => Number((i * 0.5).toFixed(3))),
+    downbeatOffset: 0,
+  };
+
+  const plan = generateAutoClipPlan(binItems, beatGrid, [], 0, durationSec, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    shuffleOrder: false,
+    sourceOrder: 'date_asc',
+    maxPhotoSec: 2.0,
+    minClipSec: 1.0,
+    maxClipSec: 10.0,
+    mediaPriority: 'auto',
+    strictSingleUse: true,
+    fillToTargetEnd: true,
+    hasAudio: true,
+    monoData: mono,
+    sampleRate,
+    excludeEdgeSec: 2,
+  });
+
+  assert.ok(plan.length >= 6, `Expected full montage, got ${plan.length} clips`);
+  for (let i = 1; i < plan.length; i++) {
+    assert.notEqual(
+      plan[i].binItemId,
+      plan[i - 1].binItemId,
+      `Adjacent repeat at index ${i}: ${plan[i].binItemId}`
+    );
+  }
+
+  const photoPlacements = plan.filter((p) => p.binItemId.startsWith('p'));
+  const videoPlacements = plan.filter((p) => p.binItemId.startsWith('v'));
+  assert.ok(photoPlacements.length >= 2, `Expected multiple photos placed, got ${photoPlacements.length}`);
+  assert.ok(videoPlacements.length >= 2, `Expected multiple videos placed, got ${videoPlacements.length}`);
+
+  // Every photo must obey maxPhotoSec: 2.0 (small float rounding tolerance)
+  for (const p of photoPlacements) {
+    assert.ok(
+      p.durationSec <= 2.05,
+      `Photo ${p.binItemId} stretched to ${p.durationSec}s (expected <= 2.05s)`
+    );
+  }
+
+  // Videos carry longer phrases than photos on average
+  const avgPhotoDur = photoPlacements.reduce((s, p) => s + p.durationSec, 0) / photoPlacements.length;
+  const avgVideoDur = videoPlacements.reduce((s, p) => s + p.durationSec, 0) / videoPlacements.length;
+  assert.ok(
+    avgVideoDur > avgPhotoDur,
+    `Expected avg video (${avgVideoDur.toFixed(2)}s) > avg photo (${avgPhotoDur.toFixed(2)}s)`
+  );
+
+  // Per-stream chronological order preserved (first appearance of each unique photo/video ID increases in day)
+  const photoNums = photoPlacements.map((p) => Number(p.binItemId.slice(1)));
+  for (let i = 1; i < photoNums.length; i++) {
+    assert.ok(
+      photoNums[i] > photoNums[i - 1],
+      `Photos out of chronological order: [${photoNums.join(', ')}]`
+    );
+  }
+  const seenVideoOrder: number[] = [];
+  for (const v of videoPlacements) {
+    const n = Number(v.binItemId.slice(1));
+    if (!seenVideoOrder.includes(n)) seenVideoOrder.push(n);
+  }
+  for (let i = 1; i < seenVideoOrder.length; i++) {
+    assert.ok(
+      seenVideoOrder[i] > seenVideoOrder[i - 1],
+      `Videos out of chronological order: [${seenVideoOrder.join(', ')}]`
+    );
+  }
+});
+
+test('melody-driven casting assigns videos to sustained calm phrases and photos to short drop accents', () => {
+  const binItems: MediaBinItem[] = [
+    ...Array.from({ length: 4 }, (_, i) => ({
+      id: `vid-${i + 1}`,
+      kind: 'video' as const,
+      fileName: `vid_${i + 1}.mp4`,
+      url: `blob:vid-${i + 1}`,
+      width: 1920,
+      height: 1080,
+      videoDuration: 30,
+      defaultDurationSec: 30,
+    })),
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: `pho-${i + 1}`,
+      kind: 'image' as const,
+      fileName: `pho_${i + 1}.jpg`,
+      url: `blob:pho-${i + 1}`,
+      width: 1920,
+      height: 1080,
+      defaultDurationSec: 4,
+    })),
+  ];
+
+  // Verify every preset defines a short maxPhotoSec ceiling (<= 3.0s) and explicit mediaPriority
+  for (const preset of AUTO_CLIP_PRESETS) {
+    assert.ok(
+      typeof preset.config.maxPhotoSec === 'number' && preset.config.maxPhotoSec <= 3.0,
+      `Preset ${preset.id} should define maxPhotoSec <= 3.0s`
+    );
+    assert.ok(
+      preset.config.mediaPriority !== undefined,
+      `Preset ${preset.id} should define mediaPriority`
+    );
+  }
+
+  const sampleRate = 8000;
+  const durationSec = 48;
+  const mono = new Float32Array(sampleRate * durationSec);
+  for (let i = 0; i < mono.length; i++) {
+    const t = i / sampleRate;
+    if (t < 24) {
+      // Soft sustained vocal/legato melody (mid-range harmonics, no sharp percussion)
+      mono[i] =
+        0.15 * Math.sin(2 * Math.PI * 392 * t) +
+        0.1 * Math.sin(2 * Math.PI * 523.25 * t);
+    } else {
+      // Energetic drop with crisp transient hits every beat
+      const beatPhase = t % 0.5;
+      const env = Math.exp(-beatPhase * 15);
+      const kick = Math.sin(2 * Math.PI * 70 * beatPhase) * env;
+      const lead = (Math.floor(t / 1) % 2 === 0 ? 587.33 : 783.99);
+      mono[i] = 0.65 * kick + 0.25 * Math.sin(2 * Math.PI * lead * t);
+    }
+  }
+  const beatGrid = {
+    bpm: 120,
+    exactBpm: 120,
+    beatSec: 0.5,
+    beats: Array.from({ length: durationSec * 2 + 1 }, (_, i) => Number((i * 0.5).toFixed(3))),
+    downbeatOffset: 0,
+  };
+
+  const plan = generateAutoClipPlan(binItems, beatGrid, [], 0, durationSec, {
+    mode: 'auto_rhythm',
+    rhythm: 'auto',
+    mediaPriority: 'auto',
+    minClipSec: 1.0,
+    maxClipSec: 9.0,
+    maxPhotoSec: 2.0,
+    strictSingleUse: false,
+    fillToTargetEnd: true,
+    hasAudio: true,
+    monoData: mono,
+    sampleRate,
+    excludeEdgeSec: 2,
+    variationSeed: 42,
+  });
+
+  const calmClips = plan.filter((p) => p.startSec < 20);
+  const dropClips = plan.filter((p) => p.startSec >= 24);
+  const calmVideoTime = calmClips
+    .filter((p) => p.binItemId.startsWith('vid-'))
+    .reduce((s, p) => s + p.durationSec, 0);
+  const calmTotalTime = Math.max(0.01, calmClips.reduce((s, p) => s + p.durationSec, 0));
+  const dropPhotoCount = dropClips.filter((p) => p.binItemId.startsWith('pho-')).length;
+
+  assert.ok(
+    calmVideoTime / calmTotalTime >= 0.7,
+    `Expected videos to dominate calm vocal section (>=70% time), got ${((calmVideoTime / calmTotalTime) * 100).toFixed(1)}%`
+  );
+  assert.ok(
+    dropPhotoCount >= 2,
+    `Expected photos on punchy drop accents (>=2), got ${dropPhotoCount}`
+  );
+  for (const p of plan.filter((x) => x.binItemId.startsWith('pho-'))) {
+    assert.ok(p.durationSec <= 2.05, `Photo ${p.binItemId} exceeded maxPhotoSec: ${p.durationSec}s`);
+  }
 });
 
 

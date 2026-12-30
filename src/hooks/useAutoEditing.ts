@@ -270,6 +270,7 @@ export function useAutoEditing({
             mediaPriority: effectiveSyncCfg.mediaPriority,
             minClipSec: effectiveSyncCfg.minClipSec,
             maxClipSec: effectiveSyncCfg.maxClipSec,
+            maxPhotoSec: effectiveSyncCfg.maxPhotoSec,
             targetDurationSec: effectiveSyncCfg.targetDurationSec,
             startOffsetSec,
             avoidAdjacentRepeat: effectiveSyncCfg.avoidAdjacentRepeat,

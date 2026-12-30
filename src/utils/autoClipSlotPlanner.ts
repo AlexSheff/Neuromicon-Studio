@@ -17,6 +17,9 @@ export interface MusicalSlot {
   cutImpact: number;
   section: MusicalSectionType;
   isPreDrop: boolean;
+  melodyPeak?: number;
+  vocalLevel?: number;
+  onsetPeak?: number;
 }
 
 export interface PlanMusicalSlotsParams {
@@ -71,6 +74,10 @@ export interface PlanMusicalSlotsResult {
   isDownbeatIndex: (idx: number) => boolean;
   isSectionBoundaryIdx: (idx: number) => boolean;
   computeCutImpactAtBeat: (idx: number, fallback?: number) => number;
+  computeSlotAudioFeatures: (
+    startIdx: number,
+    endIdx: number
+  ) => Pick<MusicalSlot, 'melodyPeak' | 'vocalLevel' | 'onsetPeak'>;
   maxSlots: number;
 }
 
@@ -261,6 +268,33 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
   const hasRealAudioSignals = Boolean(
     monoData && monoData.length > 0 && sampleRate && sampleRate > 0
   );
+  const computeSlotAudioFeatures = (
+    startIdx: number,
+    endIdx: number
+  ): Pick<MusicalSlot, 'melodyPeak' | 'vocalLevel' | 'onsetPeak'> => {
+    if (isGridOnlySync || !hasRealAudioSignals || beatTimes.length === 0) {
+      return {};
+    }
+    const s = Math.max(0, Math.min(beatTimes.length - 1, startIdx));
+    const eExclusive = Math.max(s + 1, Math.min(beatTimes.length, endIdx));
+    let melodyPeak = melodyScoreAt(s, 0.35);
+    let onsetPeak = Math.max(beatStrength[s] ?? 0, onsetAccent[s] ?? 0);
+    let vocalSum = 0;
+    let vocalCount = 0;
+    for (let b = s; b < eExclusive; b++) {
+      const m = melodyScoreAt(b, 0.35);
+      if (m > melodyPeak) melodyPeak = m;
+      const o = Math.max(beatStrength[b] ?? 0, onsetAccent[b] ?? 0);
+      if (b <= s + 1 && o > onsetPeak) onsetPeak = o;
+      vocalSum += vocalPresence[b] ?? 0.35;
+      vocalCount++;
+    }
+    return {
+      melodyPeak: Number(Math.max(0, Math.min(1, melodyPeak)).toFixed(3)),
+      onsetPeak: Number(Math.max(0, Math.min(1, onsetPeak)).toFixed(3)),
+      vocalLevel: Number(Math.max(0, Math.min(1, vocalCount > 0 ? vocalSum / vocalCount : 0.35)).toFixed(3)),
+    };
+  };
 
   const getBeatStepsForIndex = (
     bIdx: number
@@ -356,17 +390,17 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
           : stage1SlotOrd % 3 === 1 && prevStep1 >= barBeats;
     const calmSectionSuppressesTinyPunch =
       hasRealAudioSignals &&
-      uniqueVideoContentKeysCount >= 3 &&
-      uniqueImageKeysCount > 4 &&
-      (section === 'intro' ||
+      (section === 'beatless' ||
         section === 'outro' ||
-        section === 'beatless' ||
-        (section === 'verse' && rawEnergy < 0.46));
+        (section === 'intro' && rawEnergy < 0.36) ||
+        (uniqueVideoContentKeysCount >= 3 &&
+          uniqueImageKeysCount > 4 &&
+          (section === 'intro' || (section === 'verse' && rawEnergy < 0.46))));
 
     const allowShortPhotoPunch =
       allowFastPhotoPunchesInStage1 &&
       hasMixedPool &&
-      shouldShuffle &&
+      (shouldShuffle || mode !== 'sequential') &&
       section !== 'beatless' &&
       !calmSectionSuppressesTinyPunch &&
       mediaPriority !== 'video_first' &&
@@ -903,6 +937,7 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
         cutImpact,
         section,
         isPreDrop: dropImpactSet.has(nextIdx),
+        ...computeSlotAudioFeatures(beatIdx, nextIdx),
       };
       break;
     }
@@ -944,6 +979,7 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
           cutImpact: hitStrength,
           section,
           isPreDrop: dropImpactSet.has(endIdx),
+          ...computeSlotAudioFeatures(beatIdx, endIdx),
         };
       } else {
         break;
@@ -1065,6 +1101,7 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
           cutImpact: (onsetAccent[endBeat] ?? 0.5) * 0.55 + (melodicNovelty[endBeat] ?? 0.4) * 0.45,
           section: tailSection,
           isPreDrop: dropImpactSet.has(endBeat),
+          ...computeSlotAudioFeatures(startBeatIdx, endBeat),
         });
       }
     }
@@ -1084,6 +1121,7 @@ export function planMusicalSlots(params: PlanMusicalSlotsParams): PlanMusicalSlo
     isDownbeatIndex,
     isSectionBoundaryIdx,
     computeCutImpactAtBeat,
+    computeSlotAudioFeatures,
     maxSlots,
   };
 }

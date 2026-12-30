@@ -68,10 +68,16 @@ export function AutoClipGeneratorBox({
 }: AutoClipGeneratorBoxProps) {
   const sourceOrder: AutoClipSourceOrder = autoClipCfg.sourceOrder ?? 'library';
   const isChronoOrder = sourceOrder === 'date_asc' || sourceOrder === 'date_desc';
-  const activeMediaCount = mediaBin.filter((b) => b.roleTag !== 'hide').length;
-  const datedMediaCount = mediaBin.filter(
-    (b) => b.roleTag !== 'hide' && getMediaSortTimestamp(b) !== undefined
+  const activeItems = mediaBin.filter((b) => b.roleTag !== 'hide');
+  const activeMediaCount = activeItems.length;
+  const activePhotosCount = activeItems.filter((b) => b.kind === 'image').length;
+  const activeVideosCount = activeItems.filter((b) => b.kind === 'video').length;
+  const hasPhotos = activePhotosCount > 0;
+  const hasMixedMedia = activePhotosCount > 0 && activeVideosCount > 0;
+  const datedMediaCount = activeItems.filter(
+    (b) => getMediaSortTimestamp(b) !== undefined
   ).length;
+  const maxPhotoSecVal = Math.max(0.6, Math.min(6.0, autoClipCfg.maxPhotoSec ?? 2.4));
   return (
     <div className="rounded-lg border border-amber-500/35 bg-[#151A25] p-2.5 space-y-2 mt-2">
                     <div className="flex items-start justify-between gap-2">
@@ -87,9 +93,13 @@ export function AutoClipGeneratorBox({
                         </h3>
                         <p className="text-[10px] text-gray-400 leading-snug mt-0.5">
                           {sourceOrder === 'date_asc'
-                            ? t.autoClipModeHintDateAsc
+                            ? autoClipCfg.mode === 'sequential'
+                              ? t.autoClipModeHintDateAsc
+                              : t.autoClipModeHintDateAscRhythm
                             : sourceOrder === 'date_desc'
-                              ? t.autoClipModeHintDateDesc
+                              ? autoClipCfg.mode === 'sequential'
+                                ? t.autoClipModeHintDateDesc
+                                : t.autoClipModeHintDateDescRhythm
                               : autoClipCfg.mode === 'auto_rhythm'
                                 ? t.autoClipModeHintAuto
                                 : autoClipCfg.mode === 'sequential'
@@ -207,14 +217,21 @@ export function AutoClipGeneratorBox({
                           key={m.id}
                           type="button"
                           onClick={() =>
-                            setAutoClipCfg((prev) => ({
-                              ...prev,
-                              mode: m.id,
-                              editorialProfile: undefined,
-                              shuffleOrder: m.id !== 'sequential',
-                              sourceOrder: m.id === 'sequential' ? prev.sourceOrder ?? 'library' : 'library',
-                              presetId: undefined,
-                            }))
+                            setAutoClipCfg((prev) => {
+                              const prevOrd = prev.sourceOrder ?? 'library';
+                              const keepChrono =
+                                m.id !== 'random' &&
+                                (prevOrd === 'date_asc' || prevOrd === 'date_desc');
+                              return {
+                                ...prev,
+                                mode: m.id,
+                                editorialProfile: undefined,
+                                sourceOrder: m.id === 'random' ? 'library' : prevOrd,
+                                shuffleOrder:
+                                  m.id === 'random' ? true : m.id === 'sequential' || keepChrono ? false : true,
+                                presetId: undefined,
+                              };
+                            })
                           }
                           className={`py-1 px-1 rounded border text-[10px] font-semibold cursor-pointer truncate ${
                             autoClipCfg.mode === m.id
@@ -255,8 +272,16 @@ export function AutoClipGeneratorBox({
                               setAutoClipCfg((prev) => ({
                                 ...prev,
                                 sourceOrder: ord.id,
-                                mode: ord.id === 'library' ? prev.mode : 'sequential',
-                                shuffleOrder: ord.id === 'library' ? prev.shuffleOrder : false,
+                                mode:
+                                  ord.id === 'library'
+                                    ? prev.mode
+                                    : prev.mode === 'random'
+                                      ? 'auto_rhythm'
+                                      : prev.mode,
+                                shuffleOrder:
+                                  ord.id === 'library'
+                                    ? prev.mode !== 'sequential'
+                                    : false,
                                 presetId: undefined,
                               }))
                             }
@@ -278,6 +303,78 @@ export function AutoClipGeneratorBox({
                         </p>
                       )}
                     </div>
+
+                    {/* Melody-Driven Photo vs Video Controls (always visible when relevant) */}
+                    {(hasMixedMedia || hasPhotos) && (
+                      <div className="space-y-1.5 rounded border border-[#262B38] bg-[#0E1016]/80 px-2 py-1.5">
+                        {hasMixedMedia && (
+                          <div className="space-y-1">
+                            <span className="text-[9.5px] text-gray-400 block font-medium">
+                              {t.autoClipMediaMixLabel}
+                            </span>
+                            <div className="grid grid-cols-3 gap-1">
+                              {(
+                                [
+                                  { id: 'auto', label: t.autoClipMixAuto },
+                                  { id: 'video_first', label: t.autoClipMixVideoFirst },
+                                  { id: 'photo_beats', label: t.autoClipMixPhotoBeats },
+                                ] as { id: AutoClipMediaPriority; label: string }[]
+                              ).map((mp) => (
+                                <button
+                                  key={mp.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setAutoClipCfg((prev) => ({
+                                      ...prev,
+                                      mediaPriority: mp.id,
+                                      presetId: undefined,
+                                    }))
+                                  }
+                                  className={`py-1 px-1 rounded border text-[9.5px] font-medium cursor-pointer truncate transition-colors ${
+                                    (autoClipCfg.mediaPriority ?? 'auto') === mp.id
+                                      ? 'border-emerald-500/80 bg-emerald-500/15 text-emerald-200'
+                                      : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
+                                  }`}
+                                >
+                                  {mp.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {hasPhotos && (
+                          <label className="block space-y-0.5">
+                            <div className="flex justify-between text-[9.5px] text-gray-400">
+                              <span>{t.autoClipMaxPhotoLabel}</span>
+                              <span className="font-mono text-amber-200">
+                                {maxPhotoSecVal.toFixed(1)}s
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.6}
+                              max={6.0}
+                              step={0.2}
+                              value={maxPhotoSecVal}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setAutoClipCfg((prev) => ({
+                                  ...prev,
+                                  maxPhotoSec: val,
+                                  presetId: undefined,
+                                }));
+                              }}
+                              className="w-full studio-slider"
+                            />
+                            {hasMixedMedia && (
+                              <span className="text-[9px] text-gray-500 leading-snug block">
+                                {t.autoClipMaxPhotoHint}
+                              </span>
+                            )}
+                          </label>
+                        )}
+                      </div>
+                    )}
 
                     {/* Optional Timeline Slice Shuffle Toggle (Sequential vs Shuffled on Timeline) */}
                     <label
@@ -437,39 +534,41 @@ export function AutoClipGeneratorBox({
                           </div>
                         </div>
 
-                        {/* Media Mix Priority */}
-                        <div className="space-y-1">
-                          <span className="text-[10px] text-gray-400 block">
-                            {t.autoClipMediaMixLabel}
-                          </span>
-                          <div className="grid grid-cols-3 gap-1">
-                            {(
-                              [
-                                { id: 'auto', label: t.autoClipMixAuto },
-                                { id: 'video_first', label: t.autoClipMixVideoFirst },
-                                { id: 'photo_beats', label: t.autoClipMixPhotoBeats },
-                              ] as { id: AutoClipMediaPriority; label: string }[]
-                            ).map((mp) => (
-                              <button
-                                key={mp.id}
-                                type="button"
-                                onClick={() =>
-                                  setAutoClipCfg((prev) => ({
-                                    ...prev,
-                                    mediaPriority: mp.id,
-                                  }))
-                                }
-                                className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
-                                  (autoClipCfg.mediaPriority ?? 'auto') === mp.id
-                                    ? 'border-emerald-500/80 bg-emerald-500/15 text-emerald-200'
-                                    : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
-                                }`}
-                              >
-                                {mp.label}
-                              </button>
-                            ))}
+                        {/* Media Mix Priority (shown here only if not already shown above for mixed libraries) */}
+                        {!hasMixedMedia && (
+                          <div className="space-y-1">
+                            <span className="text-[10px] text-gray-400 block">
+                              {t.autoClipMediaMixLabel}
+                            </span>
+                            <div className="grid grid-cols-3 gap-1">
+                              {(
+                                [
+                                  { id: 'auto', label: t.autoClipMixAuto },
+                                  { id: 'video_first', label: t.autoClipMixVideoFirst },
+                                  { id: 'photo_beats', label: t.autoClipMixPhotoBeats },
+                                ] as { id: AutoClipMediaPriority; label: string }[]
+                              ).map((mp) => (
+                                <button
+                                  key={mp.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setAutoClipCfg((prev) => ({
+                                      ...prev,
+                                      mediaPriority: mp.id,
+                                    }))
+                                  }
+                                  className={`py-1 px-1 rounded border text-[9.5px] cursor-pointer truncate ${
+                                    (autoClipCfg.mediaPriority ?? 'auto') === mp.id
+                                      ? 'border-emerald-500/80 bg-emerald-500/15 text-emerald-200'
+                                      : 'border-[#262B38] bg-[#141821] text-gray-400 hover:border-gray-500'
+                                  }`}
+                                >
+                                  {mp.label}
+                                </button>
+                              ))}
+                            </div>
                           </div>
-                        </div>
+                        )}
 
                         {/* Min & Max Clip Duration Sliders */}
                         <div className="grid grid-cols-2 gap-2">
